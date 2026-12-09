@@ -1720,10 +1720,10 @@ public:
 				std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(playDet.file_size) / 1.0e9);
 				rows.push_back({ "File", text });
 			}
-			if (playDet.critic > 0.0f) {
+			if (playDet.critic > 0.0f && jfprofile::ratingsShown()) {
 				rows.push_back({ "Critics", std::to_string(static_cast<int>(playDet.critic + 0.5f)) + "%" });
 			}
-			if (playDet.community > 0.0f) {
+			if (playDet.community > 0.0f && jfprofile::ratingsShown()) {
 				char text[16];
 				std::snprintf(text, sizeof(text), "%.1f / 10", static_cast<double>(playDet.community));
 				rows.push_back({ "Viewers", text });
@@ -1899,13 +1899,13 @@ public:
 		float rx = 150.0f;
 		const float ry = 112.0f;
 		char text[48];
-		if (playDetState == 1 && playDet.critic > 0.0f) {
+		if (playDetState == 1 && playDet.critic > 0.0f && jfprofile::ratingsShown()) {
 			list.circle(rx + 10.0f, ry - 8.0f, 10.0f, hui::gfx::Color{ 0.98f, 0.35f, 0.24f, shown });
 			std::snprintf(text, sizeof(text), "%d%% critics", static_cast<int>(playDet.critic + 0.5f));
 			hui::ui::text(list, kit.fonts.semibold, text, rx + 30.0f, ry, 24, hui::gfx::Color{ 1, 1, 1, 0.85f * shown });
 			rx += 30.0f + kit.fonts.semibold.measure(text, 24) + 34.0f;
 		}
-		if (playDetState == 1 && playDet.community > 0.0f) {
+		if (playDetState == 1 && playDet.community > 0.0f && jfprofile::ratingsShown()) {
 			list.star(rx + 10.0f, ry - 8.0f, 11.0f, hui::gfx::Color{ 1.0f, 0.82f, 0.4f, shown });
 			std::snprintf(text, sizeof(text), "%.1f viewers", static_cast<double>(playDet.community));
 			hui::ui::text(list, kit.fonts.semibold, text, rx + 30.0f, ry, 24, hui::gfx::Color{ 1, 1, 1, 0.85f * shown });
@@ -2649,6 +2649,7 @@ public:
 		}
 		// the Discover tab is part of the design: it runs Seerr's page through these hooks, inside its own update and draw
 		::jf::discoverEnabled() = jfprofile::seerrEnabled();
+		::jf::ratingsShown() = jfprofile::ratingsShown();
 		if (::jf::discoverGo() == 3) {
 			::jf::discoverGo() = 0;
 			seerr.deactivate();

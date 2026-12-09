@@ -175,6 +175,12 @@ inline bool &discoverEnabled()
     static bool value = false;
     return value;
 }
+// Settings > Display: the critics' and viewers' ratings on the wheel and a title's page (the player asks jfprofile)
+inline bool &ratingsShown()
+{
+    static bool value = true;
+    return value;
+}
 // The program gives the design these to run Seerr's page inside the design: it is drawn with the tabs and gets the pad
 // from the design's own input handling. Plain function pointers, because this file knows none of the kit's types.
 struct DiscoverHooks
