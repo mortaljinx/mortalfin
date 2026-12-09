@@ -1986,7 +1986,7 @@ class Shelf
                 list.rounded_rect(Rect{row.x + 150.0f, ty - 9.0f, 360.0f, 18.0f}, 9.0f, kWhite.with_alpha(0.08f * a));
                 continue;
             }
-            const bool rated = it.rating > 0.0f;
+            const bool rated = it.rating > 0.0f && ::jf::ratingsShown();
             const std::string title(fonts.semibold.font->fit(it.title, 28, lw - 150.0f - (it.runtime[0] ? 150.0f : 40.0f) - (rated ? 100.0f : 0.0f)));
             ui::text(list, fonts.semibold, title.c_str(), row.x + 140.0f, ty + 10.0f, 28, kWhite.with_alpha(a));
             if (it.runtime[0])
@@ -2059,7 +2059,7 @@ class Shelf
         ui::text(list, fonts.regular, meta.c_str(), tx, y, 24, kWhite.with_alpha(0.7f));
         y += 46.0f;
         // the rating: stars and the number out of ten
-        if (it.rating > 0.0f)
+        if (it.rating > 0.0f && ::jf::ratingsShown())
         {
             char score[24];
             std::snprintf(score, sizeof(score), "%.1f / 10", static_cast<double>(it.rating * 2.0f));
@@ -2215,7 +2215,7 @@ class Shelf
                                   "  \xC2\xB7  %s", it.runtime);
         if (it.year > 0 && used > 0 && used < static_cast<int>(sizeof(text)))
             std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), "  \xC2\xB7  %d", it.year);
-        const bool rated = it.rating > 0.0f;
+        const bool rated = it.rating > 0.0f && ::jf::ratingsShown();
         char score[8];
         std::snprintf(score, sizeof(score), "%.1f", static_cast<double>(it.rating));
         constexpr float kStar = 11.0f;
@@ -2642,7 +2642,9 @@ class Shelf
                     std::snprintf(text, sizeof(text), "%s", it.runtime[0] ? it.runtime : "-");
                 break;
             case 2:
-                if (it.rating > 0.0f)
+                if (!::jf::ratingsShown())
+                    std::snprintf(text, sizeof(text), "Off");
+                else if (it.rating > 0.0f)
                 {
                     std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(it.rating));
                     draw_stars(list, tile.x + 88, tile.y + 60, it.rating, 7.0f, 17.0f, appear);
@@ -2674,7 +2676,7 @@ class Shelf
         // What critics and viewers think
         float rx = x;
         const float ry = panel.y + 684;
-        if (have && det_.critic > 0.0f)
+        if (have && det_.critic > 0.0f && ::jf::ratingsShown())
         {
             list.circle(rx + 14, ry, 12.0f, kTomato);
             std::snprintf(text, sizeof(text), "%d%%", static_cast<int>(det_.critic + 0.5f));
@@ -2683,7 +2685,7 @@ class Shelf
             ui::text(list, fonts.regular, "Critics", rx + 36 + w + 10, ry + 8, 20, kWhite.with_alpha(0.55f));
             rx += 36 + w + 10 + fonts.regular.measure("Critics", 20) + 36;
         }
-        if (have && det_.community > 0.0f)
+        if (have && det_.community > 0.0f && ::jf::ratingsShown())
         {
             list.star(rx + 14, ry, 13.0f, kGold);
             std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(det_.community));

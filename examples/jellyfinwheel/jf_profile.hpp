@@ -1,5 +1,5 @@
 // The profile menu: opened from the profile picture at the end of the tabs.
-// Settings (Playback, Seerr, About), Switch server, Sign out. Needs kit.hpp and jf_gate.h before it.
+// Settings (Playback, Seerr, Display, About), Switch server, Sign out. Needs kit.hpp and jf_gate.h before it.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -70,6 +70,23 @@ inline void setSeerrEnabled(bool on)
 {
 	seerrFlag() = on;
 	writeText("/data/jf-seerr-on", on ? "1" : "0");
+}
+
+// The ratings shown or not (Settings > Display). Shown unless /data/jf-no-ratings is there
+inline bool &ratingsFlag()
+{
+	static bool value = !fileExists("/data/jf-no-ratings");
+	return value;
+}
+inline bool ratingsShown() { return ratingsFlag(); }
+inline void setRatingsShown(bool on)
+{
+	ratingsFlag() = on;
+	if (on) {
+		std::remove("/data/jf-no-ratings");
+	} else {
+		writeText("/data/jf-no-ratings", "1");
+	}
 }
 
 struct Language {
@@ -220,7 +237,7 @@ class Menu
 	bool inRows_{ false };
 	// playback
 	int audio_{ 0 }, delay_{ 0 }, langAudio_{ 0 }, subMode_{ 0 }, langSub_{ 0 }, subSize_{ 1 }, hdr_{ 0 };
-	bool autoNext_{ true }, seerr_{ false };
+	bool autoNext_{ true }, seerr_{ false }, ratings_{ true };
 	std::string name_, server_, seerrAddress_;
 	bool seerrSession_{ false };
 
@@ -239,6 +256,7 @@ class Menu
 		const int gain = std::atoi(readText("/data/jf-hdr-gain").c_str());
 		hdr_ = gain >= 100 ? std::min(20, (gain - 100 + 2) / 5) : 0;
 		seerr_ = seerrEnabled();
+		ratings_ = ratingsShown();
 		seerrAddress_ = readText("/data/jf-seerr");
 		seerrSession_ = !readText("/data/jf-seerr-cookie").empty();
 	}
@@ -271,6 +289,9 @@ class Menu
 			out.push_back({ "Account", seerrSession_ ? "Signed in" : "Not signed in",
 				"Seerr uses your Jellyfin account. Press Cross to sign in again with your password.", 2 });
 			out.push_back({ "Disconnect", "", "Forgets the Seerr sign-in on this console.", 2 });
+		} else if (cat == 2) {
+			out.push_back({ "Ratings", ratings_ ? "On" : "Off",
+				"The critics' and viewers' scores on the wheel, a title's page and in the player. Off shows none.", 1 });
 		}
 		return out;
 	}
@@ -292,12 +313,12 @@ class Menu
 		const bool press = in.is_pressed(hui::Action::confirm);
 		if (!inRows_) {
 			if (in.nav == hui::Direction::up) {
-				cat_ = wrap(cat_ - 1, 3);
+				cat_ = wrap(cat_ - 1, 4);
 				fb.play(hui::audio::Cue::focus);
 			} else if (in.nav == hui::Direction::down) {
-				cat_ = wrap(cat_ + 1, 3);
+				cat_ = wrap(cat_ + 1, 4);
 				fb.play(hui::audio::Cue::focus);
-			} else if ((press || step > 0) && cat_ < 2) {
+			} else if ((press || step > 0) && cat_ < 3) {
 				inRows_ = true;
 				row_ = 0;
 				fb.play(hui::audio::Cue::open);
@@ -376,6 +397,12 @@ class Menu
 			fb.play(hui::audio::Cue::tab);
 			return;
 		}
+		if (cat_ == 2) {
+			ratings_ = !ratings_;
+			setRatingsShown(ratings_);
+			fb.play(hui::audio::Cue::tab);
+			return;
+		}
 		// Seerr
 		switch (row_) {
 		case 0:
@@ -436,9 +463,9 @@ class Menu
 		list.bordered_rect(panel, 40.0f, Color{ 0, 0, 0, 0 }, 1.5f, Color{ 1, 1, 1, 0.2f });
 		hui::ui::text(list, fonts.display, "Settings", panel.x + 56.0f, panel.y + 92.0f, 56, white);
 		// the categories
-		static const char *const cats[3] = { "Playback", "Seerr", "About" };
+		static const char *const cats[4] = { "Playback", "Seerr", "Display", "About" };
 		float cy = panel.y + 150.0f;
-		for (int i = 0; i < 3; i++) {
+		for (int i = 0; i < 4; i++) {
 			const Rect box{ panel.x + 40.0f, cy, 330.0f, 76.0f };
 			const bool here = i == cat_;
 			const bool focused = here && !inRows_;
@@ -454,7 +481,7 @@ class Menu
 			cy += 92.0f;
 		}
 		const float rx = panel.x + 420.0f, rw = panel.w - 420.0f - 40.0f;
-		if (cat_ == 2) {
+		if (cat_ == 3) {
 			drawAbout(list, fonts, rx, panel.y + 130.0f, rw);
 			hui::ui::text(list, fonts.regular, "Circle: back", panel.x + panel.w * 0.5f, panel.y + panel.h - 34.0f, 22,
 				white.with_alpha(0.45f), Align::center);
