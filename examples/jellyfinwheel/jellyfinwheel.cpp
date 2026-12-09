@@ -1720,10 +1720,10 @@ public:
 				std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(playDet.file_size) / 1.0e9);
 				rows.push_back({ "File", text });
 			}
-			if (playDet.critic > 0.0f) {
+			if (playDet.critic > 0.0f && jfprofile::ratingsShown()) {
 				rows.push_back({ "Critics", std::to_string(static_cast<int>(playDet.critic + 0.5f)) + "%" });
 			}
-			if (playDet.community > 0.0f) {
+			if (playDet.community > 0.0f && jfprofile::ratingsShown()) {
 				char text[16];
 				std::snprintf(text, sizeof(text), "%.1f / 10", static_cast<double>(playDet.community));
 				rows.push_back({ "Viewers", text });
