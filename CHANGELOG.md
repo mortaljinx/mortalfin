@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 (2026-12-26)
+
+- PS5: the licences of FFmpeg, OpenSSL, json-c, dav1d, bzip2, XZ Utils, libiconv and the LLVM runtime are now inside the app, with where to get their source.
+- PS5: the list of parts no longer names folders of the computer the app was built on.
+- Android TV: the newest version is always at one address, `releases/latest/download/Mortalfin-android.apk`, for the Downloader app.
+
 ## 1.0.0 (2026-12-26)
 
 **Mortalfin comes to Android TV**, with the same look and features as on the PS5.

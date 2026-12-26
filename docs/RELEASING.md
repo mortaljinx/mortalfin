@@ -35,10 +35,10 @@ Everything you commit becomes public, with the e-mail address on each commit.
    git push origin main 1.0.0
    ```
 7. On GitHub: Releases > Draft a new release > choose the tag > tick **This is a pre-release** for a beta > attach
-   `Mortalfin-<version>.zip`, `Mortalfin-<version>-androidtv.apk` and `SHA256SUMS` > **Publish** (not draft). Or with the GitHub CLI:
+   `Mortalfin-<version>.zip`, `Mortalfin-<version>-androidtv.apk`, `Mortalfin-android.apk` (the address people's Downloader code points to: never leave it out) and `SHA256SUMS` > **Publish** (not draft). Or with the GitHub CLI:
    ```bash
    gh release create 1.0.0 dist/release-1.0.0/Mortalfin-1.0.0.zip dist/release-1.0.0/Mortalfin-1.0.0-androidtv.apk \
-     dist/release-1.0.0/SHA256SUMS --title "Mortalfin 1.0.0" --notes-file docs/release-notes/1.0.0.md
+     dist/release-1.0.0/Mortalfin-android.apk dist/release-1.0.0/SHA256SUMS --title "Mortalfin 1.0.0" --notes-file docs/release-notes/1.0.0.md
    ```
    Never replace an asset of a published release: its sha256 would no longer match. Make a new version instead.
 

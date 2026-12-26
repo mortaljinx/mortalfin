@@ -6,7 +6,9 @@
 # Lose it, and everybody has to remove the app before they can install the next version.
 #
 # Needs keytool and apksigner (Ubuntu: sudo apt install default-jre-headless apksigner).
-# Writes dist/release-<version>/Mortalfin-<version>-androidtv.apk and adds it to SHA256SUMS there. Run it after
+# Writes dist/release-<version>/Mortalfin-<version>-androidtv.apk, and the same file as Mortalfin-android.apk: that name never
+# changes, so .../releases/latest/download/Mortalfin-android.apk (and the Downloader code for it) is always the newest one.
+# Both are added to SHA256SUMS there. Run it after
 # ps5/tools/release.sh, which empties that folder.
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
@@ -39,9 +41,11 @@ apksigner sign --ks "$key" --ks-key-alias mortalfin --v4-signing-enabled false -
 apksigner verify --min-sdk-version 29 "$new" || die "the signed file does not verify"
 print=$(apksigner verify --print-certs "$new" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
 mv "$new" "$out/$name"
+always=Mortalfin-android.apk
+cp "$out/$name" "$out/$always"
 sums=$out/SHA256SUMS
 touch "$sums"
-{ grep -v "  $name\$" "$sums" || true; (cd "$out" && sha256sum "$name"); } > "$sums.new"
+{ grep -v -e "  $name\$" -e "  $always\$" "$sums" || true; (cd "$out" && sha256sum "$name" "$always"); } > "$sums.new"
 mv "$sums.new" "$sums"
-echo "Signed: $out/$name"
+echo "Signed: $out/$name (and the same as $always)"
 echo "Key fingerprint (the same for every release, safe to publish): $print"

@@ -91,8 +91,13 @@ has all three), and a Jellyfin server it can reach. Phones, tablets and 32-bit b
 
 1. On the TV, allow apps from outside the store: *Settings → Device Preferences → About*, press **Build** seven times. Then
    either allow *Unknown sources* for the app you install with, or turn on *Developer options → USB / network debugging*.
-2. Get `Mortalfin-<version>-androidtv.apk` from the [latest release](../../releases/latest) onto it: with the *Downloader*
-   app, from a USB stick, or from a computer:
+2. Get the app onto it, in one of these ways:
+
+   **With the *Downloader* app** (from the TV's own app store): enter this address, which is always the newest version.
+   ```
+   github.com/mortaljinx/mortalfin/releases/latest/download/Mortalfin-android.apk
+   ```
+   **From a USB stick or a computer**, with `Mortalfin-<version>-androidtv.apk` from the [latest release](../../releases/latest):
    ```bash
    adb connect <the TV's address>
    adb install -r Mortalfin-<version>-androidtv.apk
@@ -117,9 +122,8 @@ Mortalfin's *Sound output* on *Auto*.
 
 **Install from the Homebrew Store**
 
-Once Mortalfin's entry is in the [PS5 homebrew catalog](https://github.com/blackbearreloaded/ps5-homebrew-catalog),
-install it from the Prospero Homebrew Store like any other title. No files to copy. *(Pending: the listing is being
-submitted. Until it appears, use the manual install below.)*
+Mortalfin is in the [PS5 homebrew catalog](https://github.com/blackbearreloaded/ps5-homebrew-catalog): install it from the
+Prospero Homebrew Store like any other title. No files to copy. A new version can take a little while to appear there.
 
 **Install by hand**
 

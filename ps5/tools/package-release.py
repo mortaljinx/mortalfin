@@ -142,11 +142,11 @@ def main():
         src = p["source"]
         if src["kind"] == "git":
             name = f'{p["id"]}-{src["revision"][:12]}'
-            archive(src["path"], src["revision"], name, out / "source" / f"{name}.tar.gz")
+            archive(ROOT / src["path"], src["revision"], name, out / "source" / f"{name}.tar.gz")
             sources.append((f"{name}.tar.gz", p["name"], f'{src["remote"]} at {src["revision"]}'))
             for sub, info in src.get("submodules", {}).items():
                 sname = f'{p["id"]}-{Path(sub).name}-{info["revision"][:12]}'
-                archive(Path(src["path"]) / sub, info["revision"], sname, out / "source" / f"{sname}.tar.gz")
+                archive(ROOT / src["path"] / sub, info["revision"], sname, out / "source" / f"{sname}.tar.gz")
                 sources.append((f"{sname}.tar.gz", f'{sub}, a submodule of the title', f'{info["remote"]} at {info["revision"]}'))
             if src.get("built_with_sdk"):
                 sdk = ROOT.parent / "PS5_PayloadSDK"

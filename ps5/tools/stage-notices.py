@@ -21,6 +21,7 @@ Copyright (C) 2026 Mihawk
 SPDX-License-Identifier: MIT
 """
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -33,6 +34,11 @@ ROOT = PS5.parent
 
 def git(repo, *args):
     return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def beside(repo):
+    """A checkout as seen from the project: the title ships this, so it says nothing of the computer it was built on."""
+    return os.path.relpath(repo, ROOT)
 
 
 def revision(repo):
@@ -116,7 +122,7 @@ def main():
                 "Apache-2.0 OR MIT (the Vulkan headers)",
         copyright=["Copyright (c) 2016-2026 Sascha Willems", "Copyright (C) 2026 Mihawk", "and each library's authors"],
         artifacts=["eboot.bin", "shaders/"], texts="licenses/title/",
-        source=dict(kind="git", path=str(ROOT), remote=remote, revision=rev, dirty=dirty,
+        source=dict(kind="git", path=beside(ROOT), remote=remote, revision=rev, dirty=dirty,
                     submodules={"external/glm": dict(remote="https://github.com/g-truc/glm", revision=glm)})))
 
     # The UI kit, in a title that has the module
@@ -129,7 +135,7 @@ def main():
                               "and the UI module that draws with it (ps5/ui/)",
             licence="GPL-3.0-or-later", copyright=["Copyright (C) 2026 BlackBearReloaded", "Copyright (C) 2026 Mihawk"],
             artifacts=["eboot.bin", "assets/hui/"], texts="licenses/ui-kit/",
-            source=dict(kind="git", path=str(kit), remote="https://github.com/mihawk-99/PS5_VKHomebrewUI", revision=kit_rev,
+            source=dict(kind="git", path=beside(kit), remote="https://github.com/mihawk-99/PS5_VKHomebrewUI", revision=kit_rev,
                         dirty=False)))
 
     # The payload SDK fork: its platform layer and headers
@@ -144,7 +150,7 @@ def main():
         licence="GPL-3.0-or-later; musl's regex MIT; dlmalloc public domain",
         copyright=["Copyright (C) John Törnblom and the ps5-payload-dev contributors", "Copyright (C) 2026 Mihawk"],
         artifacts=["eboot.bin"], texts="licenses/platform/",
-        source=dict(kind="git", path=str(sdk), remote="https://github.com/mihawk-99/PS5_PayloadSDK", revision=sdk_rev,
+        source=dict(kind="git", path=beside(sdk), remote="https://github.com/mihawk-99/PS5_PayloadSDK", revision=sdk_rev,
                     dirty=False)))
 
     # PS5_Vulkan: the link recipe, the CRT and its startup, the AGC imports, libc.prx
@@ -155,7 +161,7 @@ def main():
                               "sce_module/libc.prx",
         licence="GPL-3.0-or-later", copyright=["Copyright (C) 2026 Mihawk"],
         artifacts=["eboot.bin", "sce_module/libc.prx"], texts="licenses/ps5-vulkan/",
-        source=dict(kind="git", path=str(vulkan), remote=vremote, revision=vrev, dirty=vdirty)))
+        source=dict(kind="git", path=beside(vulkan), remote=vremote, revision=vrev, dirty=vdirty)))
 
     # RADV: Mesa's Vulkan driver, from my PS5_Mesa fork, built by PS5_Vulkan
     provenance = (archive.parent.parent / "PROVENANCE.txt").read_text()
@@ -169,14 +175,18 @@ def main():
         licence="MIT, with other licences stated per file (licenses/radv/Mesa-license.rst)",
         copyright=["Copyright the Mesa contributors (per-file notices in the source)"],
         artifacts=["eboot.bin"], texts="licenses/radv/",
-        source=dict(kind="git", path=str(mesa), remote="https://github.com/mihawk-99/PS5_Mesa", revision=mesa_rev,
+        source=dict(kind="git", path=beside(mesa), remote="https://github.com/mihawk-99/PS5_Mesa", revision=mesa_rev,
                     dirty=False, built_with_sdk=radv_sdk.group(1) if radv_sdk else None)))
 
+    def licence_text(dest, path):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            write_text(dest, ROOT, rev, path)
+        except subprocess.CalledProcessError:  # not committed yet: a development build, not a release
+            shutil.copy2(ROOT / path, dest)
+
     # The LLVM runtime the SDK links in
-    llvm = ROOT.parent / "PS5_LLVM/llvm/LICENSE.TXT"
-    if llvm.exists():
-        (out / "llvm-runtime").mkdir()
-        shutil.copy2(llvm, out / "llvm-runtime/LICENSE.TXT")
+    licence_text(out / "llvm-runtime/LICENSE.TXT", "ps5/licenses/LLVM-LICENSE.txt")
     parts.append(dict(
         id="llvm-runtime", name="LLVM libc++, libc++abi, libunwind and compiler-rt builtins (linked into eboot.bin)",
         licence="Apache-2.0 WITH LLVM-exception",
@@ -186,13 +196,6 @@ def main():
                     url="https://github.com/ps5-payload-dev/sdk/releases/tag/v0.42")))
 
     # The https tunnel (ps5/src/jf/jf_tls.cpp): Mbed TLS, and Mozilla's root certificates
-    def licence_text(dest, path):
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            write_text(dest, ROOT, rev, path)
-        except subprocess.CalledProcessError:  # not committed yet: a development build, not a release
-            shutil.copy2(ROOT / path, dest)
-
     licence_text(out / "mbedtls/LICENSE.txt", "ps5/licenses/mbedtls-LICENSE.txt")
     parts.append(dict(
         id="mbedtls", name="Mbed TLS 3.6.7, the TLS client behind https (built by ps5/tools/build-mbedtls.sh)",
@@ -210,6 +213,33 @@ def main():
         artifacts=["eboot.bin"], texts="licenses/mozilla-ca/",
         source=dict(kind="fixed", revision="certifi 2026.7.22 (cacert.pem); the embedded copy is in the title's source",
                     url="https://github.com/certifi/python-certifi")))
+
+    # The libraries in ps5/src/jf/lib/libjf_deps.a and vendor/dav1d-ps5: the film reader, the decoders and what they need.
+    # All but dav1d are the ps5-payload-dev package builds (pacbrew), unchanged
+    built = "built by https://github.com/ps5-payload-dev/pacbrew-repo"
+    for ident, what, licence, holder, text, version, url in (
+            ("ffmpeg", "FFmpeg 7.0.1: reading, decoding and converting film and sound (configured with --enable-version3)",
+             "LGPL-3.0-or-later", "Copyright (c) 2000-2024 the FFmpeg developers", "FFmpeg-LGPL-3.0.txt", "n7.0.1, " + built,
+             "https://github.com/FFmpeg/FFmpeg/tree/n7.0.1"),
+            ("openssl", "OpenSSL 3.5.2 (libssl, libcrypto), used by FFmpeg", "Apache-2.0",
+             "Copyright (c) 1998-2025 The OpenSSL Project Authors; Copyright (c) 1995-1998 Eric A. Young, Tim J. Hudson",
+             "OpenSSL-LICENSE.txt", "openssl-3.5.2, " + built, "https://github.com/openssl/openssl/tree/openssl-3.5.2"),
+            ("json-c", "json-c 0.19: the server's answers", "MIT",
+             "Copyright (c) 2009-2012 Eric Haszlakiewicz; Copyright (c) 2004, 2005 Metaparadigm Pte Ltd", "json-c-MIT.txt",
+             "json-c-0.19", "https://github.com/json-c/json-c/tree/json-c-0.19-20260627"),
+            ("dav1d", "dav1d 1.5.1: AV1 film (built by ps5/tools/build-dav1d.sh)", "BSD-2-Clause",
+             "Copyright (c) 2018-2025 VideoLAN and dav1d authors", "dav1d-BSD-2-Clause.txt", "1.5.1",
+             "https://code.videolan.org/videolan/dav1d/-/tree/1.5.1"),
+            ("bzip2", "bzip2 1.0.8 (libbz2), used by FFmpeg", "bzip2-1.0.6", "Copyright (C) 1996-2019 Julian R Seward",
+             "bzip2-LICENSE.txt", "bzip2-1.0.8, " + built, "https://sourceware.org/pub/bzip2/"),
+            ("xz", "XZ Utils 5.4.6 (liblzma), used by FFmpeg", "public domain", "The XZ Utils authors", "xz-COPYING.txt",
+             "v5.4.6, " + built, "https://github.com/tukaani-project/xz/tree/v5.4.6"),
+            ("libiconv", "GNU libiconv 1.17, used by FFmpeg", "LGPL-2.1-or-later", "Copyright (C) the Free Software Foundation, Inc.",
+             "libiconv-LGPL-2.1.txt", "1.17, " + built, "https://ftp.gnu.org/pub/gnu/libiconv/")):
+        licence_text(out / ident / text, "ps5/licenses/" + text)
+        parts.append(dict(id=ident, name=what, licence=licence, copyright=[holder], artifacts=["eboot.bin"],
+                          texts=f"licenses/{ident}/", source=dict(kind="fixed", revision=version, url=url)))
+    licence_text(out / "ffmpeg/GPL-3.0.txt", "ps5/licenses/GPL-3.0.txt")  # the LGPL-3.0 adds to it
 
     (out / "components.json").write_text(json.dumps(parts, indent=1, ensure_ascii=False) + "\n")
     has_kit = any(p["id"] == "ui-kit" for p in parts)
