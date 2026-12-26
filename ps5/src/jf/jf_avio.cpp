@@ -22,9 +22,11 @@ extern "C" {
 
 namespace {
 constexpr int bufferSize = 256 * 1024;
+constexpr int receiveSeconds = 1; // of a patient source: how soon it notices that nobody waits any more
 constexpr int64_t skipLimit = 512 * 1024; // a forward seek this short is read through, not reconnected
 
 struct Source {
+	const void *noOptions{ nullptr }; // first: FFmpeg looks here for a table of options (an AVClass) when it searches a reader's
 	std::string host, path, auth;
 	int port{ 0 };
 	std::atomic<bool> *stop{ nullptr };
@@ -34,6 +36,7 @@ struct Source {
 	std::vector<uint8_t> lead;  // body bytes that arrived with the headers
 	size_t leadOff{ 0 };
 	int connects{ 0 };
+	int patience{ 0 };          // seconds the answer may take to begin; 0: one receive timeout
 };
 
 bool sendAll(int fd, const char *data, size_t n)
@@ -114,14 +117,15 @@ bool connectAt(Source *s, int64_t offset)
 		return false;
 	}
 	timeval tv;
-	tv.tv_sec = 5;
+	tv.tv_sec = s->patience > 0 ? receiveSeconds : 5;
 	tv.tv_usec = 0;
 	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
 	char req[6144];
 	int n = std::snprintf(req, sizeof(req),
-		"GET %s HTTP/1.1\r\nHost: %s:%d\r\n%sRange: bytes=%lld-\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-		s->path.c_str(), s->host.c_str(), s->port, s->auth.c_str(), static_cast<long long>(offset));
+		"GET %s HTTP/%s\r\nHost: %s:%d\r\n%sRange: bytes=%lld-\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+		// 1.0 where the length may be unknown: the end of the connection is the end of it, and nothing comes in chunks
+		s->path.c_str(), s->patience > 0 ? "1.0" : "1.1", s->host.c_str(), s->port, s->auth.c_str(), static_cast<long long>(offset));
 	if (n <= 0 || n >= static_cast<int>(sizeof(req)) || !sendAll(fd, req, static_cast<size_t>(n))) {
 		say("AVIO: request send failed");
 		close(fd);
@@ -131,8 +135,13 @@ bool connectAt(Source *s, int64_t offset)
 	std::string head;
 	char chunk[2048];
 	size_t headEnd = std::string::npos;
+	int waited = 0;
 	while (headEnd == std::string::npos && head.size() < 16384) {
 		ssize_t got = recv(fd, chunk, sizeof(chunk), 0);
+		if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && waited < s->patience && !(s->stop && s->stop->load())) {
+			waited += receiveSeconds; // the server is still making it
+			continue;
+		}
 		if (got <= 0) {
 			say("AVIO: connection ended before the response headers (recv %zd, errno %d)", got, errno);
 			close(fd);
@@ -176,7 +185,7 @@ bool connectAt(Source *s, int64_t offset)
 
 int readRaw(Source *s, uint8_t *buf, int size)
 {
-	int failures = 0;
+	int failures = 0, waits = 0;
 	for (;;) {
 		if (s->stop && s->stop->load()) {
 			return AVERROR_EXIT;
@@ -207,6 +216,13 @@ int readRaw(Source *s, uint8_t *buf, int size)
 		}
 		if (got < 0 && errno == EINTR) {
 			continue;
+		}
+		if (got == 0 && s->size < 0) {
+			s->size = s->pos; // the length was not said: this is the end
+			return AVERROR_EOF;
+		}
+		if (got < 0 && s->patience > 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && ++waits < s->patience) {
+			continue; // slow, not gone
 		}
 		// closed early, or timed out: reconnect at the same offset
 		say("AVIO: read at %lld ended (recv %zd, errno %d), reconnecting", static_cast<long long>(s->pos), got, errno);
@@ -264,7 +280,7 @@ int64_t seekCb(void *opaque, int64_t offset, int whence)
 } // namespace
 
 AVIOContext *jf_avio_open(const char *host, int port, const char *path, const char *authHeader,
-	std::atomic<bool> *stop, int64_t *sizeOut)
+	std::atomic<bool> *stop, int64_t *sizeOut, int patience)
 {
 	Source *s = new Source();
 	s->host = host;
@@ -272,6 +288,7 @@ AVIOContext *jf_avio_open(const char *host, int port, const char *path, const ch
 	s->path = path;
 	s->auth = authHeader ? authHeader : "";
 	s->stop = stop;
+	s->patience = patience;
 	if (!connectAt(s, 0)) {
 		delete s;
 		return nullptr;

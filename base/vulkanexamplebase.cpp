@@ -7,6 +7,9 @@
 */
 
 #include "vulkanexamplebase.h"
+#if defined(JF_ANDROID)
+#include "platform_android.h"
+#endif
 
 #if defined(VK_EXAMPLE_XCODE_GENERATED)
 #if (defined(VK_USE_PLATFORM_MACOS_MVK) || defined(VK_USE_PLATFORM_METAL_EXT))
@@ -48,6 +51,8 @@ VkResult VulkanExampleBase::createInstance()
 	instanceExtensions.push_back(VK_MVK_MACOS_SURFACE_EXTENSION_NAME);
 #elif defined(VK_USE_PLATFORM_METAL_EXT)
 	instanceExtensions.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
+#elif defined(JF_ANDROID)
+	instanceExtensions.push_back("VK_KHR_android_surface");
 #elif defined(VK_USE_PLATFORM_HEADLESS_EXT)
 	instanceExtensions.push_back(VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME);
 #elif defined(VK_USE_PLATFORM_SCREEN_QNX)
@@ -532,6 +537,21 @@ void VulkanExampleBase::renderLoop()
 			}
 		}
 #elif defined(VK_EXAMPLE_PS5)
+#if defined(JF_ANDROID)
+	// Home, or another app in front: the window goes, and there is a new one on the way back
+	android_on_window(
+		[](void *user) {
+			VulkanExampleBase *self = static_cast<VulkanExampleBase *>(user);
+			vkDeviceWaitIdle(self->device);
+			self->swapChain.cleanup();
+		},
+		[](void *user) {
+			VulkanExampleBase *self = static_cast<VulkanExampleBase *>(user);
+			self->createSurface();
+			self->windowResize();
+		},
+		this);
+#endif
 	while (!quit)
 	{
 		ps5HandleInput();
@@ -1043,6 +1063,12 @@ VulkanExampleBase::VulkanExampleBase()
 	width = 3840;
 	height = 2160;
 	ui.scale = 2.5f;
+#if defined(JF_ANDROID)
+	// Android TV gives an app a 1920x1080 window; the swapchain takes the window's size whatever this says
+	width = 1920;
+	height = 1080;
+	ui.scale = 1.25f;
+#endif
 #endif
 
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)

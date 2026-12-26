@@ -350,7 +350,7 @@ namespace vks
 			if (!errorModeSilent) {
 				MessageBox(NULL, message.c_str(), NULL, MB_OK | MB_ICONERROR);
 			}
-#elif defined(__ANDROID__)
+#elif defined(VK_USE_PLATFORM_ANDROID_KHR)
             LOGE("Fatal error: %s", message.c_str());
 			vks::android::showAlert(message.c_str());
 #elif defined (__OHOS__)
@@ -360,7 +360,7 @@ namespace vks
 #if defined(VK_EXAMPLE_PS5)
 			// A title never calls exit (the console reports it as a crash): the launcher catches this, ends the sample and reports it
 			throw std::runtime_error(message);
-#elif !defined(__ANDROID__) && !defined(__OHOS__)
+#elif !defined(VK_USE_PLATFORM_ANDROID_KHR) && !defined(__OHOS__)
 			exit(exitCode);
 #endif
 		}
@@ -370,7 +370,7 @@ namespace vks
 			exitFatal(message, (int32_t)resultCode);
 		}
 
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 		// Android shaders are stored as assets in the apk
 		// So they need to be loaded via the asset manager
 		VkShaderModule loadShader(AAssetManager* assetManager, const char *fileName, VkDevice device)

@@ -23,7 +23,11 @@ const char *jf_device_id(void);
 #define JF_USERNAME ""
 #define JF_PASSWORD ""
 #define JF_CLIENT_NAME "Mortalfin"
+#if defined(JF_ANDROID)
+#define JF_DEVICE_NAME "Android TV"
+#else
 #define JF_DEVICE_NAME "PlayStation 5"
+#endif
 #ifdef JF_APP_VERSION
 #define JF_CLIENT_VERSION JF_APP_VERSION
 #else

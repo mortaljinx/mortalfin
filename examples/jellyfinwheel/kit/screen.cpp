@@ -16,6 +16,7 @@
 //     thread fetches them around the wheel, and a dark card stands in until then;
 //   - the tabs also hold Continue Watching, Next Up, Recently Added and Favourites, and a Search tab:
 //     CROSS on it opens an on-screen keyboard and the results appear on the wheel as you type;
+//   - DOWN goes to those letters, LEFT and RIGHT along them, UP or CROSS back to the covers (a TV remote has no L1 / R1);
 //   - SQUARE opens an A-Z picker, OPTIONS a menu to sort and filter the library;
 //   - stepping from the tabs back down to the wheel makes the row hop and its ring flash;
 //   - covers carry a progress bar, a NEW or WATCHED tag, and the favourite star (kept on the server);
@@ -52,6 +53,7 @@
 
 #include "core/tween.hpp"
 #include "ui/glyphs.hpp"
+#include "port/jf_remote.hpp"
 #include "ui/motion.hpp"
 
 #include <algorithm>
@@ -439,6 +441,17 @@ class Shelf
         return ready() && list_.lettersKnown;
     }
 
+    // The letters under the wheel have the focus (DOWN from the wheel)
+    bool on_letters() const
+    {
+        return letters_focus_;
+    }
+
+    void leave_letters()
+    {
+        letters_focus_ = false;
+    }
+
     const ::jf::List &list() const
     {
         return list_;
@@ -477,6 +490,8 @@ class Shelf
         age_ = 0.0f;
         cue_t_ = -1.0f; // no hop or ring left over from the last visit
         cue_y_ = cue_flash_ = 0.0f;
+        letters_focus_ = false;
+        letters_amt_ = 0.0f;
         if (hold_open_)
             hold_open_ = false; // back from a show's episodes: its page is as it was left
         else
@@ -511,6 +526,8 @@ class Shelf
         cue_flash_ = cue_t_ >= 0.0f ? std::exp(-3.5f * cue_t_) : 0.0f;
         tick_wait_ = std::max(0.0f, tick_wait_ - dt);
         letter_flash_ = std::max(0.0f, letter_flash_ - dt / 1.1f);
+        letters_focus_ = letters_focus_ && lettered() && !open_; // sorted another way meanwhile: there are none
+        letters_amt_ += ((letters_focus_ ? 1.0f : 0.0f) - letters_amt_) * (reduced() ? 1.0f : 1.0f - std::exp(-14.0f * dt));
         if (open_)
             update_details(input, dt, feedback);
         else if (episode_mode())
@@ -587,7 +604,9 @@ class Shelf
             draw_episodes(list, lift);
         else
         {
+            list.push_opacity(1.0f - 0.24f * letters_amt_);
             draw_row(list, lift);
+            list.pop_opacity();
             draw_caption(list, lift);
             draw_scrub_bar(list, lift);
             draw_letter(list);
@@ -767,6 +786,12 @@ class Shelf
     void play_episode(app::Feedback &feedback)
     {
         const ::jf::Item &it = item(current());
+        if (it.watchedPending)
+        {
+            feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+            ::jf::actionNotice() = "Wait for the watched status update to finish";
+            return;
+        }
         if (!it.ready || !it.playable)
         {
             feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
@@ -869,8 +894,57 @@ class Shelf
             play_episode(feedback);
     }
 
+    bool has_letter(int k) const
+    {
+        return list_.letters[k] < count_ && (k < 26 ? list_.letters[k + 1] : count_) > list_.letters[k];
+    }
+
+    // LEFT and RIGHT go along the letters, the wheel to the first title of each; UP, OK or Back return to the covers
+    void update_letters(const InputFrame &input, app::Feedback &feedback)
+    {
+        if (input.is_pressed(Action::up) || input.is_pressed(Action::confirm) || input.is_pressed(Action::back))
+        {
+            letters_focus_ = false;
+            cue_t_ = 0.0f;
+            feedback.play(audio::Cue::focus, 1.14f, 0.0f, 0.9f);
+            return;
+        }
+        const int direction = input.nav == Direction::right || input.is_pressed(Action::page_next)  ? 1
+                              : input.nav == Direction::left || input.is_pressed(Action::page_prev) ? -1
+                                                                                                    : 0;
+        if (direction == 0)
+            return;
+        int k = bucket_of(current()) + direction;
+        while (k >= 0 && k < 27 && !has_letter(k))
+            k += direction;
+        if (k < 0 || k > 26)
+        {
+            if (!input.nav_repeat)
+                refuse(direction, feedback);
+            return;
+        }
+        settle_on(list_.letters[k]);
+        quiet_ = true;
+        letter_flash_ = 1.0f;
+        letter_shown_ = letter_char(k);
+        feedback.play(audio::Cue::tab, 1.0f + 0.06f * static_cast<float>(direction), 0.4f * static_cast<float>(direction));
+    }
+
     void update_wheel(const InputFrame &input, app::Feedback &feedback)
     {
+        if (letters_focus_)
+        {
+            update_letters(input, feedback);
+            return;
+        }
+        if (input.is_pressed(Action::down) && lettered())
+        {
+            if (drive_ == Drive::scrub)
+                release();
+            letters_focus_ = true;
+            feedback.play(audio::Cue::focus, 0.9f, 0.0f, 0.8f);
+            return;
+        }
         // The stick also produces nav repeats; while it scrubs, those are not
         // steps. A D-pad press arrives with the stick at rest.
         const bool scrubbing = std::fabs(input.stick_x) >= kStickDead && !input.focus_lost;
@@ -1057,7 +1131,7 @@ class Shelf
         return it.playable && it.resumeSeconds > 1.0f;
     }
 
-    // The buttons that are on the page, left to right: 0 play or resume, 1 from start, 2 audio, 3 subtitles
+    // The buttons on the page: play, restart, audio, subtitles and watched status.
     int slots(int *ids) const
     {
         int n = 0;
@@ -1071,6 +1145,8 @@ class Shelf
             ids[n++] = 1;
         ids[n++] = 2;
         ids[n++] = 3;
+        if (item(opened_).kindRaw == "Movie" || item(opened_).kindRaw == "Episode")
+            ids[n++] = 4;
         return n;
     }
 
@@ -1082,6 +1158,12 @@ class Shelf
 
     void poll_seasons(float dt)
     {
+        if (is_series() && season_revision_ != ::jf::watchedRevision())
+        {
+            season_revision_ = ::jf::watchedRevision();
+            season_state_ = 0;
+            season_wait_ = 0.0f;
+        }
         if (!is_series() || season_state_ != 0)
             return;
         season_wait_ -= dt;
@@ -1301,7 +1383,7 @@ class Shelf
 
     void move_focus(Direction direction, app::Feedback &feedback)
     {
-        int ids[4];
+        int ids[5];
         const int n = slots(ids);
         int at = 0;
         for (int i = 0; i < n; ++i)
@@ -1343,6 +1425,12 @@ class Shelf
         {
         case 0:
         case 1:
+            if (it.watchedPending)
+            {
+                feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+                ::jf::actionNotice() = "Wait for the watched status update to finish";
+                return;
+            }
             if (!it.playable)
             {
                 // A series or a collection: look inside it
@@ -1371,9 +1459,25 @@ class Shelf
         case 2:
             open_picker(Modal::audio, feedback);
             break;
-        default:
+        case 3:
             open_picker(Modal::subs, feedback);
             break;
+        case 4:
+        {
+            ::jf::Item &current = *list_.items[static_cast<std::size_t>(opened_)];
+            if (current.watchedPending || !::jf_gate_set_watched(current.gateIndex, current.watched ? 0 : 1))
+            {
+                feedback.play(audio::Cue::error, 1.0f, 0.0f, 0.6f);
+                ::jf::actionNotice() = "Could not start watched status update";
+                return;
+            }
+            for (const auto &list : ::jf::lists())
+                for (const auto &other : list->items)
+                    if (other->id == current.id)
+                        other->watchedPending = true;
+            feedback.play(audio::Cue::open);
+            break;
+        }
         }
     }
 
@@ -1986,7 +2090,7 @@ class Shelf
                 list.rounded_rect(Rect{row.x + 150.0f, ty - 9.0f, 360.0f, 18.0f}, 9.0f, kWhite.with_alpha(0.08f * a));
                 continue;
             }
-            const bool rated = it.rating > 0.0f;
+            const bool rated = it.rating > 0.0f && ::jf::look().viewers;
             const std::string title(fonts.semibold.font->fit(it.title, 28, lw - 150.0f - (it.runtime[0] ? 150.0f : 40.0f) - (rated ? 100.0f : 0.0f)));
             ui::text(list, fonts.semibold, title.c_str(), row.x + 140.0f, ty + 10.0f, 28, kWhite.with_alpha(a));
             if (it.runtime[0])
@@ -2059,7 +2163,7 @@ class Shelf
         ui::text(list, fonts.regular, meta.c_str(), tx, y, 24, kWhite.with_alpha(0.7f));
         y += 46.0f;
         // the rating: stars and the number out of ten
-        if (it.rating > 0.0f)
+        if (it.rating > 0.0f && ::jf::look().viewers)
         {
             char score[24];
             std::snprintf(score, sizeof(score), "%.1f / 10", static_cast<double>(it.rating * 2.0f));
@@ -2215,7 +2319,7 @@ class Shelf
                                   "  \xC2\xB7  %s", it.runtime);
         if (it.year > 0 && used > 0 && used < static_cast<int>(sizeof(text)))
             std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), "  \xC2\xB7  %d", it.year);
-        const bool rated = it.rating > 0.0f;
+        const bool rated = it.rating > 0.0f && ::jf::look().viewers;
         char score[8];
         std::snprintf(score, sizeof(score), "%.1f", static_cast<double>(it.rating));
         constexpr float kStar = 11.0f;
@@ -2258,9 +2362,12 @@ class Shelf
         const float bx = kBarX + dx_;
         const float span = std::max(1.0f, last());
         list.push_opacity(in * (1.0f - tween::clamp01(lift * 2.5f)));
-        list.rounded_rect({bx, bar_y - 2.0f, kBarW, 4.0f}, 2.0f, kWhite.with_alpha(0.14f));
+        list.rounded_rect({bx, bar_y - 2.0f, kBarW, 4.0f}, 2.0f, kWhite.with_alpha(0.14f * (1.0f - letters_amt_)));
+        // With the focus the letters spread out evenly, large enough to read from the sofa; the bar steps back for them
+        const float on = letters_amt_;
         if (count_ <= kDotsMax)
         {
+            list.push_opacity(1.0f - on);
             for (int i = 0; i < count_; ++i)
             {
                 const float x = bx + kBarW * static_cast<float>(i) / span;
@@ -2269,22 +2376,36 @@ class Shelf
                 else
                     list.circle(x, bar_y, 2.5f, kWhite.with_alpha(0.36f));
             }
+            list.pop_opacity();
         }
-        else if (list_.lettersKnown)
+        if (list_.lettersKnown && (count_ > kDotsMax || on > 0.01f))
         {
-            const int here = bucket_of(centre_);
+            const int here = bucket_of(letters_focus_ ? current() : centre_);
+            int total = 0, at = 0;
+            for (int k = 0; k < 27; ++k)
+                total += has_letter(k) ? 1 : 0;
+            const float pitch = std::min(56.0f, 1400.0f / static_cast<float>(std::max(1, total)));
+            const float left = bx + kBarW * 0.5f - pitch * 0.5f * static_cast<float>(total - 1);
+            const float seen = count_ > kDotsMax ? 1.0f : on;
             for (int k = 0; k < 27; ++k)
             {
-                const int start = list_.letters[k];
-                const int next = k < 26 ? list_.letters[k + 1] : count_;
-                if (start >= count_ || next <= start)
+                if (!has_letter(k))
                     continue; // no titles under this letter
-                const float x = bx + kBarW * static_cast<float>(start) / span;
+                const float along = bx + kBarW * static_cast<float>(list_.letters[k]) / span;
+                const float x = along + (left + pitch * static_cast<float>(at++) - along) * on;
                 const bool now = k == here;
-                list.circle(x, bar_y, now ? 4.0f : 2.5f, kWhite.with_alpha(now ? 0.95f : 0.36f));
+                list.circle(along, bar_y, now ? 4.0f : 2.5f, kWhite.with_alpha((now ? 0.95f : 0.36f) * (1.0f - on) * seen));
+                const float y = bar_y + 34.0f + 12.0f * on;
+                if (now && on > 0.01f)
+                {
+                    const Rect ring{x - 26.0f, y - 38.0f, 52.0f, 52.0f};
+                    list.glow(ring, 26.0f, 18.0f, palette_[4].value().with_alpha(0.5f * on));
+                    list.rounded_rect(ring, 26.0f, kWhite.with_alpha(on));
+                }
                 const char label[2] = {letter_char(k), 0};
-                ui::text(list, fonts.semibold, label, x, bar_y + 34.0f, now ? 20 : 15,
-                         kWhite.with_alpha(now ? 0.95f : 0.45f), gfx::Align::center);
+                const float size = (now ? 20.0f : 15.0f) + (now ? 12.0f : 11.0f) * on;
+                const Color ink = now ? gfx::mix(kWhite, kInk, on).with_alpha(0.95f) : kWhite.with_alpha(0.45f + 0.3f * on);
+                ui::text(list, fonts.semibold, label, x, y, size, ink.with_alpha(ink.a * seen), gfx::Align::center);
             }
         }
 
@@ -2300,8 +2421,8 @@ class Shelf
             left = at + 22.0f - width;
         const Rect thumb{left, bar_y - 8.0f, width, 16.0f};
         const Color accent = palette_[4].value();
-        list.glow(thumb, 8.0f, 16.0f, accent.with_alpha(0.45f));
-        list.rounded_rect(thumb, 8.0f, gfx::mix(accent, kWhite, 0.35f));
+        list.glow(thumb, 8.0f, 16.0f, accent.with_alpha(0.45f * (1.0f - on)));
+        list.rounded_rect(thumb, 8.0f, gfx::mix(accent, kWhite, 0.35f).with_alpha(1.0f - on));
 
         // The place in numbers; during a fast spin the large counter says it.
         char text[16];
@@ -2316,7 +2437,7 @@ class Shelf
 
     // A rounded button of the film's page: a small caption over a value
     void draw_pill(gfx::DrawList &list, const Rect &r, bool focus, bool enabled, const char *caption,
-                   const std::string &value, const Color &accent, float breath) const
+                   const std::string &value, const Color &accent, float breath, float value_size = 24.0f) const
     {
         const ui::Fonts &fonts = context_.fonts;
         const float a = enabled ? 1.0f : 0.5f;
@@ -2334,8 +2455,8 @@ class Shelf
         const Color ink = focus ? kInk : kWhite;
         ui::text(list, fonts.semibold, caption, r.x + 26.0f, r.y + 24.0f, 13, ink.with_alpha((focus ? 0.55f : 0.5f) * a),
                  gfx::Align::left, 3.0f);
-        const std::string fitted(fonts.semibold.font->fit(value.c_str(), 24, r.w - 52.0f));
-        ui::text(list, fonts.semibold, fitted.c_str(), r.x + 26.0f, r.y + r.h - 14.0f, 24, ink.with_alpha(a));
+        const std::string fitted(fonts.semibold.font->fit(value.c_str(), value_size, r.w - 52.0f));
+        ui::text(list, fonts.semibold, fitted.c_str(), r.x + 26.0f, r.y + r.h - 14.0f, value_size, ink.with_alpha(a));
     }
 
     // A small tag (4K, HDR ...); returns its width
@@ -2404,7 +2525,7 @@ class Shelf
     // Bottom right of the wheel, clear of the row and the hints: scan it for the title's page
     void draw_corner_qr(gfx::DrawList &list, float lift) const
     {
-        if (count_ <= 0 || stale() || lift > 0.02f)
+        if (count_ <= 0 || stale() || lift > 0.02f || !::jf::look().qr)
             return;
         const ::jf::Item &it = item(current());
         if (it.qrUrl.empty())
@@ -2489,7 +2610,7 @@ class Shelf
         if (have && it.badges & ::jf::Item::kBadgeAtmos)
             cx += draw_chip(list, cx, meta_y - 8.0f, "ATMOS", kWhite.with_alpha(0.16f), kWhite) + 10.0f;
 
-        // The buttons: resume, from start, audio, subtitles
+        // The buttons: resume, from start, audio, subtitles, watched status
         const float press = launch_.running ? tween::ping(launch_.progress()) : 0.0f;
         const bool second = resumable();
         const bool can = it.playable;
@@ -2514,12 +2635,22 @@ class Shelf
                                  : second ? "Resume " + clock_text(it.resumeSeconds) : std::string("Play");
         const float row_y = panel.y + 196;
         const bool series = it.kindRaw == "Series";
-        float widths[4] = {second ? 262.0f : 300.0f, second ? 206.0f : 0.0f, second ? 214.0f : 322.0f, second ? 214.0f : 322.0f};
+        const bool can_mark = it.kindRaw == "Movie" || it.kindRaw == "Episode";
+        float widths[5] = {second ? 262.0f : 300.0f, second ? 206.0f : 0.0f,
+                           second ? 214.0f : 322.0f, second ? 214.0f : 322.0f, 0.0f};
+        if (can_mark)
+        {
+            widths[0] = second ? 195.0f : 220.0f;
+            widths[1] = second ? 154.0f : 0.0f;
+            widths[2] = second ? 180.0f : 220.0f;
+            widths[3] = second ? 180.0f : 220.0f;
+            widths[4] = second ? 187.0f : 250.0f;
+        }
         if (series)
             widths[0] = 300.0f, widths[1] = 300.0f, widths[2] = widths[3] = 0.0f;
         float bx = x;
         const float gap = second ? 14.0f : 14.0f;
-        for (int id = 0; id < 4; ++id)
+        for (int id = 0; id < 5; ++id)
         {
             if (widths[id] <= 0.0f)
                 continue;
@@ -2527,8 +2658,12 @@ class Shelf
             bx += widths[id] + gap;
             if (id <= 1 && focus_ == id && !reduced())
                 r = r.inset(-4.0f * press);
-            const char *caption = id == 0 ? (series ? "SEASON" : !can ? "BROWSE" : second ? "CONTINUE" : "WATCH") : id == 1 ? (series ? "WATCH" : "RESTART") : id == 2 ? "AUDIO" : "SUBTITLES";
-            std::string value = id == 0 ? play_value : id == 1 ? std::string("From start") : id == 2 ? audio_value : sub_value;
+            const char *caption = id == 0 ? (series ? "SEASON" : !can ? "BROWSE" : second ? "CONTINUE" : "WATCH")
+                                   : id == 1 ? (series ? "WATCH" : "RESTART")
+                                   : id == 2 ? "AUDIO" : id == 3 ? "SUBTITLES" : "MARK AS";
+            std::string value = id == 0 ? play_value : id == 1 ? std::string("From start")
+                                : id == 2 ? audio_value : id == 3 ? sub_value
+                                : it.watchedPending ? "Saving..." : it.watched ? "Unwatched" : "Watched";
             if (series)
             {
                 const JfGateSeason *chosen = season_state_ == 1 ? &seasons_[season_sel_] : nullptr;
@@ -2547,7 +2682,8 @@ class Shelf
                     value = "Episodes";
             }
             const bool enabled = id == 0 ? true : (can || (series && id == 1));
-            draw_pill(list, r, focus_ == id, enabled, caption, value, it.accent, breath);
+            draw_pill(list, r, focus_ == id, enabled, caption, value, it.accent, breath,
+                      can_mark && second ? 20.0f : 24.0f);
             if (series && id == 0)
             {
                 // a small arrow: this opens a list
@@ -2602,7 +2738,7 @@ class Shelf
         constexpr float kTileGap = 16.0f;
         const float tile_w = (width - 3.0f * kTileGap) / 4.0f;
         const bool show_size = have && it.playable && det_.file_size > 0;
-        const char *labels[] = {"TYPE", show_size ? "FILE SIZE" : series ? "SEASONS" : "LENGTH", "RATING", "WATCHED"};
+        const char *labels[] = {"TYPE", show_size ? "FILE SIZE" : series ? "SEASONS" : "LENGTH", ::jf::look().viewers ? "RATING" : "YEAR", "WATCHED"};
         for (int i = 0; i < 4; ++i)
         {
             const float appear = tween::stagger(appear_panel, i, 0.1f, 0.6f);
@@ -2642,7 +2778,9 @@ class Shelf
                     std::snprintf(text, sizeof(text), "%s", it.runtime[0] ? it.runtime : "-");
                 break;
             case 2:
-                if (it.rating > 0.0f)
+                if (!::jf::look().viewers) // the year stands there instead
+                    std::snprintf(text, sizeof(text), it.year > 0 ? "%d" : "-", it.year);
+                else if (it.rating > 0.0f)
                 {
                     std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(it.rating));
                     draw_stars(list, tile.x + 88, tile.y + 60, it.rating, 7.0f, 17.0f, appear);
@@ -2674,7 +2812,7 @@ class Shelf
         // What critics and viewers think
         float rx = x;
         const float ry = panel.y + 684;
-        if (have && det_.critic > 0.0f)
+        if (have && det_.critic > 0.0f && ::jf::look().critics)
         {
             list.circle(rx + 14, ry, 12.0f, kTomato);
             std::snprintf(text, sizeof(text), "%d%%", static_cast<int>(det_.critic + 0.5f));
@@ -2683,7 +2821,7 @@ class Shelf
             ui::text(list, fonts.regular, "Critics", rx + 36 + w + 10, ry + 8, 20, kWhite.with_alpha(0.55f));
             rx += 36 + w + 10 + fonts.regular.measure("Critics", 20) + 36;
         }
-        if (have && det_.community > 0.0f)
+        if (have && det_.community > 0.0f && ::jf::look().viewers)
         {
             list.star(rx + 14, ry, 13.0f, kGold);
             std::snprintf(text, sizeof(text), "%.1f", static_cast<double>(det_.community));
@@ -2771,6 +2909,14 @@ class Shelf
     {
         const ui::Fonts &fonts = context_.fonts;
         const ui::GlyphStyle style = ui::GlyphStyle::dark();
+        if (!open_ && letters_focus_ && !overlay_)
+        {
+            const ui::Hint hints[] = {{ui::Button::dpad, "Letter"}, {ui::Button::cross, "Back to the wheel"}};
+            list.push_opacity(1.0f - lift);
+            ::jfremote::drawHints(list, fonts, style, hints, 2, 1824, true);
+            list.pop_opacity();
+            return;
+        }
         if (open_)
         {
             list.push_opacity(tween::clamp01(lift * 2.0f));
@@ -2778,7 +2924,7 @@ class Shelf
             {
                 const ui::Hint hints[] = {{ui::Button::dpad, "Choose"}, {ui::Button::cross, "Select"},
                                           {ui::Button::circle, "Close"}};
-                ui::draw_hints(list, fonts, style, hints, 3, 1824, true);
+                ::jfremote::drawHints(list, fonts, style, hints, 3, 1824, true);
             }
             else
             {
@@ -2788,11 +2934,11 @@ class Shelf
                                           {ui::Button::options, "Cast"},
                                           {ui::Button::circle, "Back"}};
                 if (cast_available())
-                    ui::draw_hints(list, fonts, style, hints, 5, 1824, true);
+                    ::jfremote::drawHints(list, fonts, style, hints, 5, 1824, true);
                 else
                 {
                     const ui::Hint plain[] = {hints[0], hints[1], hints[2], hints[4]};
-                    ui::draw_hints(list, fonts, style, plain, 4, 1824, true);
+                    ::jfremote::drawHints(list, fonts, style, plain, 4, 1824, true);
                 }
             }
             list.pop_opacity();
@@ -2804,7 +2950,7 @@ class Shelf
                                       {ui::Button::touchpad, "Search"},
             };
             list.push_opacity(tween::stagger(age_, 9, 0.08f, 0.5f) * (1.0f - lift));
-            ui::draw_hints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
+            ::jfremote::drawHints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
             draw_touch_fallback(list, tween::stagger(age_, 9, 0.08f, 0.5f) * (1.0f - lift));
             list.pop_opacity();
         }
@@ -2816,14 +2962,16 @@ class Shelf
                                       {ui::Button::triangle, "Favorite"},
                                       {ui::Button::circle, "Back"}};
             list.push_opacity(tween::stagger(age_, 9, 0.08f, 0.5f) * (1.0f - lift));
-            ui::draw_hints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
+            ::jfremote::drawHints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
             list.pop_opacity();
         }
         else
         {
+            // A remote's way to the letters is DOWN: the legend says so, and its menu need not step through them
+            const bool down = ::jfremote::active() && lettered();
             const ui::Hint hints[] = {{ui::Button::left_stick, "Spin"},
-                                      {ui::Button::dpad, "Step"},
-                                      {ui::Button::l1, "Letter", ui::Button::r1},
+                                      {ui::Button::dpad, down ? "Step  /  Down for A-Z" : "Step"},
+                                      down ? ui::Hint{ui::Button::left_stick, ""} : ui::Hint{ui::Button::l1, "Letter", ui::Button::r1},
                                       {ui::Button::l2, "Jump", ui::Button::r2},
                                       {ui::Button::cross, "Open"},
                                       {ui::Button::triangle, "Favorite"},
@@ -2832,7 +2980,7 @@ class Shelf
                                       {ui::Button::touchpad, "Search"},
             };
             list.push_opacity(tween::stagger(age_, 9, 0.08f, 0.5f) * (1.0f - lift) * (overlay_ ? 0.0f : 1.0f));
-            ui::draw_hints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
+            ::jfremote::drawHints(list, fonts, style, hints, static_cast<int>(std::size(hints)), 1824, true);
             draw_touch_fallback(list, 1.0f);
             list.pop_opacity();
         }
@@ -2868,6 +3016,8 @@ class Shelf
     bool quiet_ = true;        // the current movement already had its sound
     bool against_end_ = false; // the wheel is past an end (refuse once)
     float tick_wait_ = 0.0f;   // seconds until the next tick may play
+    bool letters_focus_ = false; // the letters under the wheel have the d-pad
+    float letters_amt_ = 0.0f;   // ... and how far they have come forward
     float letter_flash_ = 0.0f; // 1 right after an L1 / R1 jump, then fades
     char letter_shown_ = '#';
 
@@ -2879,7 +3029,8 @@ class Shelf
     Modal modal_ = Modal::none;
     Modal modal_shown_ = Modal::none; // what the fading page was
     float modal_amt_ = 0.0f;
-    int focus_ = 0; // 0 play, 1 from start, 2 audio, 3 subtitles, 4 summary, 5 QR
+    int focus_ = 0; // 0 play, 1 from start, 2 audio, 3 subtitles, 4 watched status
+    std::uint64_t season_revision_ = 0;
     JfGateSeason seasons_[JF_GATE_SEASONS] = {};
     int seasons_n_ = 0;
     int season_state_ = 0; // 0 asked, 1 here, -1 none
@@ -3149,7 +3300,7 @@ class Keyboard
             ui::text(list, fonts.semibold, key.label, r.cx(), r.cy() + (word ? 8.0f : 12.0f), word ? 20 : 32,
                      gfx::mix(kWhite.with_alpha(0.9f), kInk, near), gfx::Align::center, word ? 2.0f : 0.0f);
         }
-        ui::text(list, fonts.regular, "Cross  type      Square  delete      Triangle  space      Circle  close", panel.cx(),
+        ui::text(list, fonts.regular, ::jfremote::active() ? "OK  type      Back  close" : "Cross  type      Square  delete      Triangle  space      Circle  close", panel.cx(),
                  panel.y + panel.h - 24.0f, 20, kWhite.with_alpha(0.5f), gfx::Align::center);
         list.pop_opacity();
     }
@@ -3393,7 +3544,7 @@ class LetterGrid
                          gfx::Align::center);
             }
         }
-        ui::text(list, fonts.regular, "Cross  jump      Circle  close", panel.cx(), panel.y + panel.h - 26.0f, 20,
+        ui::text(list, fonts.regular, ::jfremote::active() ? "OK  jump      Back  close" : "Cross  jump      Circle  close", panel.cx(), panel.y + panel.h - 26.0f, 20,
                  kWhite.with_alpha(0.5f), gfx::Align::center);
         list.pop_opacity();
     }
@@ -3519,7 +3670,7 @@ class SortMenu
         draw_row(list, fonts, panel, panel.y + 70.0f, "SORT BY", sorts, 5, sort_, row_ == 0);
         if (!favourites_)
             draw_row(list, fonts, panel, panel.y + 220.0f, "SHOW", filters, 3, filter_, row_ == 1);
-        ui::text(list, fonts.regular, "Left Right  change      Up Down  next row      Cross  apply      Circle  cancel", panel.cx(),
+        ui::text(list, fonts.regular, ::jfremote::words("Left Right  change      Up Down  next row      Cross  apply      Circle  cancel"), panel.cx(),
                  panel.y + panel.h - 26.0f, 20, kWhite.with_alpha(0.5f), gfx::Align::center);
         list.pop_opacity();
     }
@@ -3667,8 +3818,14 @@ class CoverFlow final : public app::Concept
         {
             run_overlay(input, shelf, feedback);
         }
+        else if (shelf.on_letters() && !shelf.is_open() && !busy && !disc_ && !tabs_focus_ && !input.is_pressed(Action::touch) &&
+                 !input.is_pressed(Action::west) && !input.is_pressed(Action::menu) && !input.is_pressed(Action::r3))
+        {
+            wheel_has_input = true; // UP and Back mean the wheel there, not the tabs or the level above
+        }
         else if (!shelf.is_open() && !busy)
         {
+            shelf.leave_letters();
             if (is_browse() && input.is_pressed(Action::back))
             {
                 // up one level (seasons from episodes), or back to the wheel it was opened from
@@ -3771,7 +3928,7 @@ class CoverFlow final : public app::Concept
             if (tabs_focus_)
             {
                 const ui::Hint hints[] = {{ui::Button::dpad, "Library"}, {ui::Button::cross, "Open Discover"}};
-                ui::draw_hints(frame.scene, context_.fonts, style, hints, 2, 1824, true);
+                ::jfremote::drawHints(frame.scene, context_.fonts, style, hints, 2, 1824, true);
             }
         }
         draw_tabs(frame.scene);

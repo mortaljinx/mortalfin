@@ -8,8 +8,35 @@ extern "C" {
 #include <libavutil/frame.h>
 }
 
+#include <memory>
+
 namespace jfhw
 {
+// A picture the decoder keeps and puts on the display itself, behind the program's own drawing (Android). The console's
+// decoder gives pixels instead and never makes one. Let go of without show(), it is never seen.
+struct Picture
+{
+	virtual ~Picture() = default;
+	virtual void show(double at) = 0; // on now_seconds()'s clock
+};
+
+// When the display shows its next frames: for giving the decoder's own pictures their times. Used on one thread only.
+class Beat
+{
+public:
+	Beat();
+	~Beat();
+	Beat(const Beat &) = delete;
+	Beat &operator=(const Beat &) = delete;
+	void wait(int ms);
+	double last() const;   // on now_seconds()'s clock
+	double period() const; // seconds, 0 while unknown
+
+private:
+	struct Impl;
+	Impl *impl_;
+};
+
 class Decoder
 {
 public:
@@ -30,6 +57,19 @@ public:
 	// A seek: forget everything in flight and start again at the next key frame.
 	void flush();
 	void close();
+
+	// The decoder had to start afresh (Android: another app was in front): the film must seek to where it is.
+	bool takeRestart();
+	// The picture in a frame from receive(), when it is one the decoder shows itself; else null
+	static std::shared_ptr<Picture> pictureOf(const AVFrame *fr);
+	bool dolbyVision() const; // the picture goes out as Dolby Vision
+	// Asks for a refresh rate that suits the film (0: the usual one again). The rate the display is changing to, 0 when it stays.
+	static double matchRefresh(double fps);
+	static double refreshRate();
+	// Whether a decoder chip here takes this codec (FFmpeg's name for it) at this size and depth
+	static bool takes(const char *codec, int width, int height, int bits);
+	static bool takesDolby(); // Dolby Vision, decoder and display both
+	static bool displayTakesHdr(); // of those pictures: HDR10 reaches the display as it is
 
 private:
 	struct Impl;

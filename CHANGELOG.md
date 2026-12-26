@@ -1,8 +1,27 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (2026-12-26)
 
-- Security: the sign-in page warns when the server is plain http or the certificate check is off; the program never stores your password (only the sign-in token); the build checks the dav1d download and the PS5_Vulkan / PS5_Mesa / PS5_PayloadSDK checkouts against pins (ps5/tools/pin-deps.sh).
+**Mortalfin comes to Android TV**, with the same look and features as on the PS5.
+
+### Android TV
+- Works with a plain TV remote: hold OK for everything a screen offers. Game controllers work too.
+- Dolby Vision and HDR10 on devices and screens that have them, with the device's own video decoders.
+- Dolby Digital, Dolby Digital Plus, TrueHD, DTS and DTS-HD sent untouched to a soundbar or receiver, so Atmos and DTS:X too.
+- Needs Android TV 10 or newer, 64-bit.
+
+### Both
+- New Settings, sign-in and server pages.
+- Servers are remembered, and the whole network is searched, so servers in Docker are found too.
+- Films the device cannot play can be converted by your server, and there is a streaming quality limit.
+- Discover: choose HD, 4K or a quality profile when requesting, and add your MDBList lists as rows. A row that fails to load says why.
+- Discover: hold the select button on a requested title to cancel it. Going back out of the Seerr sign-in keeps the one you had.
+- Skip intro and credits, preview pictures while scrubbing, and a choice of what the buttons beside play do.
+- The play button takes the colour of the title's logo. Critic scores and viewer ratings can be hidden.
+- Subtitle colour and background. Text subtitles are read from the film itself, so they are there at once.
+- Fixed stuttering on large films once the read-ahead buffer was full.
+- The sign-in page warns when the server is plain http or the certificate check is off.
+
 ## 1.0.0-beta.5 (2026-10-16)
 
 ### TV shows and collections

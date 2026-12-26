@@ -22,7 +22,7 @@
 #include "VulkanDevice.h"
 #include "VulkanTools.h"
 
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 #	include <android/asset_manager.h>
 #endif
 

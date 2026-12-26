@@ -21,17 +21,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <cerrno>
@@ -42,6 +45,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <netinet/in.h>
+#if defined(PS5_HOST_REFERENCE)
+#include <ifaddrs.h>
+#include <net/if.h>
+#endif
 #include <arpa/inet.h>
 
 extern "C" {
@@ -55,6 +62,8 @@ extern "C" {
 
 // The decoder's implementation is compiled once, in base/VulkanglTFModel.cpp
 #include "jf_conf.hpp"
+#include "jf_playback_features.h"
+#include "jf_playback_json.h"
 #include "stb_image.h"
 
 namespace {
@@ -129,6 +138,13 @@ struct FavouriteJob {
 	bool on;
 };
 std::deque<FavouriteJob> favouriteJobs;
+struct WatchedJob {
+	std::string id;
+	bool watched;
+};
+std::deque<WatchedJob> watchedJobs;
+std::deque<JfGateWatchedResult> watchedResults;
+std::set<std::string> watchedPending;
 
 struct DetailsRecord {
 	int state{ 0 }; // 0 asked, 1 here, 2 failed
@@ -161,10 +177,41 @@ std::deque<JfGatePoster> seasonPosterReady;
 // the episode after the one that played (see jf_gate_next_request), and the titles browsed into
 struct NextJob {
 	std::string seriesId, episodeId;
+	unsigned long long serial;
 };
 std::deque<NextJob> nextJobs;
 std::atomic<int> nextState{ 0 };
 std::atomic<int> nextIndex{ -1 };
+unsigned long long nextSerial{ 0 }; // protected by lock
+
+struct PlaybackExtrasJob {
+	int gateIndex;
+	std::string itemId, mediaSourceId;
+	int generation;
+};
+struct TrickplayJob {
+	int gateIndex, sheetIndex, generation;
+	std::string itemId;
+	jfp::TrickplayInfo info;
+};
+struct TrickplaySheetState {
+	int sheetIndex, state; // 1 queued or fetching, 2 ready, -1 unavailable
+};
+struct PlaybackExtrasRecord {
+	JfGatePlaybackExtras value{};
+	std::string itemId, mediaSourceId;
+	int generation{ 0 };
+	bool have{ false };
+};
+std::deque<PlaybackExtrasJob> playbackExtrasJobs;
+std::deque<TrickplayJob> trickplayJobs; // only the latest not-yet-started sheet is useful
+std::deque<JfGateTrickplayImage> trickplayReady;
+std::deque<TrickplaySheetState> trickplaySheetStates;
+PlaybackExtrasRecord playbackExtras;
+int playbackGeneration{ 0 };
+int currentPlaybackIndex{ -1 };
+int trickplayInFlightSheet{ -1 };
+int trickplayInFlightGeneration{ -1 };
 int browseCat{ -1 }, queueCat{ -1 };
 struct BrowseStep {
 	std::string id, name, type;
@@ -899,6 +946,172 @@ void fetchDetails(const JfSession &session, const std::string &id)
 	}
 }
 
+void removeTrickplayStateLocked(int sheetIndex)
+{
+	for (size_t i = 0; i < trickplaySheetStates.size();) {
+		if (trickplaySheetStates[i].sheetIndex == sheetIndex) {
+			trickplaySheetStates.erase(trickplaySheetStates.begin() + static_cast<std::ptrdiff_t>(i));
+		} else {
+			++i;
+		}
+	}
+}
+
+int trickplayStateLocked(int sheetIndex)
+{
+	for (size_t i = 0; i < trickplaySheetStates.size(); ++i) {
+		if (trickplaySheetStates[i].sheetIndex == sheetIndex) {
+			const TrickplaySheetState state = trickplaySheetStates[i];
+			trickplaySheetStates.erase(trickplaySheetStates.begin() + static_cast<std::ptrdiff_t>(i));
+			trickplaySheetStates.push_back(state);
+			return state.state;
+		}
+	}
+	return 0;
+}
+
+void setTrickplayStateLocked(int sheetIndex, int state)
+{
+	removeTrickplayStateLocked(sheetIndex);
+	if (state == 0) {
+		return;
+	}
+	trickplaySheetStates.push_back({ sheetIndex, state });
+	while (trickplaySheetStates.size() > 8) {
+		auto oldest = trickplaySheetStates.begin();
+		for (; oldest != trickplaySheetStates.end(); ++oldest) {
+			const int candidate = oldest->sheetIndex;
+			const bool inFlight = trickplayInFlightGeneration == playbackGeneration && trickplayInFlightSheet == candidate;
+			const bool queued = std::any_of(trickplayJobs.begin(), trickplayJobs.end(),
+				[candidate](const TrickplayJob &job) { return job.sheetIndex == candidate; });
+			if (!inFlight && !queued) {
+				break;
+			}
+		}
+		if (oldest == trickplaySheetStates.end()) {
+			break;
+		}
+		trickplaySheetStates.erase(oldest);
+	}
+}
+
+void fetchPlaybackExtras(const JfSession &session, const PlaybackExtrasJob &job)
+{
+	JfGatePlaybackExtras result{};
+	result.gate_index = job.gateIndex;
+	result.state = 1;
+
+	const std::string segmentPath = "/MediaSegments/" + job.itemId;
+	json_object *segments = getJson(session, segmentPath.c_str());
+	jfp::Segment intro{};
+	if (segments && jfp::parseMediaSegment(segments, "Intro", &intro)) {
+		result.has_intro = 1;
+		result.intro_start = intro.start;
+		result.intro_end = intro.end;
+	}
+	jfp::Segment outro{};
+	if (segments && jfp::parseMediaSegment(segments, "Outro", &outro)) {
+		result.has_outro = 1;
+		result.outro_start = outro.start;
+		result.outro_end = outro.end;
+	}
+	if (segments) {
+		json_object_put(segments);
+	}
+
+	const std::string itemPath = "/Items?userId=" + urlEncode(session.user_id) + "&ids=" + urlEncode(job.itemId) +
+		"&recursive=true&fields=Trickplay";
+	json_object *items = getJson(session, itemPath.c_str());
+	jfp::TrickplayInfo trickplay{};
+	if (items && jfp::parseTrickplayResponse(items, job.itemId, job.mediaSourceId, &trickplay)) {
+		result.trickplay_width = trickplay.width;
+		result.trickplay_height = trickplay.height;
+		result.trickplay_tile_width = trickplay.tileWidth;
+		result.trickplay_tile_height = trickplay.tileHeight;
+		result.trickplay_count = trickplay.thumbnailCount;
+		result.trickplay_interval = trickplay.interval;
+		std::snprintf(result.trickplay_media_source_id, sizeof(result.trickplay_media_source_id), "%s",
+			trickplay.mediaSourceId.c_str());
+		say("JFGATE: trickplay available: %dx%d, %d thumbnails, %.2fs interval",
+			trickplay.width, trickplay.height, trickplay.thumbnailCount, trickplay.interval);
+	} else if (items) {
+		say("JFGATE: trickplay metadata unavailable for the playing item");
+	}
+	if (items) {
+		json_object_put(items);
+	}
+
+	std::lock_guard<std::mutex> guard(lock);
+	if (job.generation == playbackGeneration && job.gateIndex == currentPlaybackIndex &&
+		playbackExtras.have && playbackExtras.generation == job.generation &&
+		playbackExtras.itemId == job.itemId && playbackExtras.mediaSourceId == job.mediaSourceId) {
+		playbackExtras.value = result;
+	}
+}
+
+void fetchTrickplaySheet(const JfSession &session, const TrickplayJob &job)
+{
+	constexpr size_t kMaxEncodedBytes = 12u * 1024u * 1024u;
+	const int perSheet = job.info.tileWidth * job.info.tileHeight;
+	const int first = job.sheetIndex * perSheet;
+	const int held = std::min(perSheet, job.info.thumbnailCount - first);
+	const int columns = std::min(job.info.tileWidth, held);
+	const int rows = (held + job.info.tileWidth - 1) / job.info.tileWidth;
+	const int expectedWidth = job.info.width * columns;
+	const int expectedHeight = job.info.height * rows;
+	const int fullWidth = job.info.width * job.info.tileWidth;
+	const int fullHeight = job.info.height * job.info.tileHeight;
+	const std::string path = "/Videos/" + job.itemId + "/Trickplay/" + std::to_string(job.info.width) + "/" +
+		std::to_string(job.sheetIndex) + ".jpg?MediaSourceId=" + urlEncode(job.info.mediaSourceId);
+	char auth[4096];
+	authorization(session, auth, sizeof(auth));
+	HttpBinaryResponse response{};
+	unsigned char *pixels = nullptr;
+	int width = 0, height = 0, channels = 0;
+	if (http_get_binary_limited(jfconf::host(), jfconf::port(), path.c_str(), auth, kMaxEncodedBytes, &response) == 0) {
+		if (response.status != 200) {
+			say("JFGATE: trickplay sheet HTTP %d", response.status);
+		} else if (!response.data || response.size == 0 ||
+			response.size > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+			!stbi_info_from_memory(response.data, static_cast<int>(response.size), &width, &height, &channels)) {
+			say("JFGATE: trickplay sheet is empty or has an invalid image header");
+		} else if (!((width == expectedWidth && height == expectedHeight) || (width == fullWidth && height == fullHeight))) {
+			say("JFGATE: trickplay sheet has unexpected dimensions: %dx%d", width, height);
+		} else {
+			pixels = stbi_load_from_memory(response.data, static_cast<int>(response.size), &width, &height, &channels, 4);
+			if (!pixels) {
+				say("JFGATE: trickplay sheet image decoding failed");
+			}
+		}
+		http_binary_response_free(&response);
+	} else {
+		say("JFGATE: trickplay sheet request failed");
+	}
+
+	std::lock_guard<std::mutex> guard(lock);
+	if (trickplayInFlightGeneration == job.generation && trickplayInFlightSheet == job.sheetIndex) {
+		trickplayInFlightGeneration = -1;
+		trickplayInFlightSheet = -1;
+	}
+	if (job.generation != playbackGeneration || job.gateIndex != currentPlaybackIndex ||
+		!playbackExtras.have || playbackExtras.generation != job.generation || !pixels) {
+		std::free(pixels);
+		if (job.generation == playbackGeneration && job.gateIndex == currentPlaybackIndex && !pixels) {
+			setTrickplayStateLocked(job.sheetIndex, -1);
+		}
+		return;
+	}
+
+	while (trickplayReady.size() >= 1) {
+		const JfGateTrickplayImage stale = trickplayReady.front();
+		trickplayReady.pop_front();
+		std::free(stale.rgba);
+		setTrickplayStateLocked(stale.sheet_index, 0);
+	}
+	trickplayReady.push_back({ job.gateIndex, job.sheetIndex, width, height, pixels });
+	setTrickplayStateLocked(job.sheetIndex, 2);
+}
+
 
 // One piece of work for the category the screen is on. Returns false when there is nothing to do.
 bool step(const JfSession &session, int cat, int centre)
@@ -1156,10 +1369,19 @@ void fetchNext(const JfSession &session, const NextJob &job)
 			}
 		}
 	}
-	if (found >= 0 && found + 1 < count && queueCat >= 0) {
-		json_object *o = json_object_array_get_idx(array, static_cast<size_t>(found + 1));
-		{
-			std::lock_guard<std::mutex> guard(lock);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (job.serial != nextSerial) {
+			if (root) {
+				json_object_put(root);
+			}
+			return;
+		}
+		if (!array || !json_object_is_type(array, json_type_array) || found < 0 || queueCat < 0) {
+			say("JFGATE: could not find the current episode in the series response");
+			nextState.store(-2);
+		} else if (found + 1 < count) {
+			json_object *o = json_object_array_get_idx(array, static_cast<size_t>(found + 1));
 			startOver(queueCat);
 			Category &q = *cats[static_cast<size_t>(queueCat)];
 			q.total = 1;
@@ -1170,12 +1392,12 @@ void fetchNext(const JfSession &session, const NextJob &job)
 			q.posterState.assign(1, 2);
 			q.pagesIn = 1;
 			say("JFGATE: the episode after this one: \"%s\"", q.entries[0].genre.c_str());
+			nextIndex.store(queueCat * JF_GATE_STRIDE);
+			nextState.store(2);
+		} else {
+			say("JFGATE: no episode after this one (%d of %d)", found + 1, count);
+			nextState.store(-1);
 		}
-		nextIndex.store(queueCat * JF_GATE_STRIDE);
-		nextState.store(2);
-	} else {
-		say("JFGATE: no episode after this one (%d of %d)", found + 1, count);
-		nextState.store(-1);
 	}
 	if (root) {
 		json_object_put(root);
@@ -1222,7 +1444,7 @@ std::atomic<int> quickAvailable{ -1 }; // -1 unknown, 0 off on this server, 1 on
 std::atomic<int> probing{ 0 };
 std::string quickSecret;
 struct AuthJob {
-	int kind{ 0 }; // 1 server, 2 password, 3 quick connect, 4 cancel quick connect, 5 discover
+	int kind{ 0 }; // 1 server, 2 password, 3 quick connect, 4 cancel quick connect, 5 discover, 6 a kept sign-in (a server, b user id)
 	std::string a, b;
 	int port{ 8096 };
 };
@@ -1284,6 +1506,234 @@ bool reachable(const char *host, int port, int ms)
 	return ok;
 }
 
+// ---- the servers signed in to before, so that changing server is not signing in all over again ----
+// /data/jf-servers: a line each, tabs between: server, its name, user, user id, token ("" once signed out)
+struct KeptServer {
+	std::string server, name, user, userId, token;
+};
+std::vector<KeptServer> keptServers; // under authLock
+bool keptLoaded = false;
+std::atomic<bool> chooserAsked{ false }; // Switch server: do not sign straight back in, the person is choosing
+
+void loadKept() // under authLock
+{
+	if (keptLoaded) {
+		return;
+	}
+	keptLoaded = true;
+	std::string text;
+	if (FILE *f = std::fopen("/data/jf-servers", "rb")) {
+		char buf[1024];
+		size_t n;
+		while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0 && text.size() < 65536) {
+			text.append(buf, n);
+		}
+		std::fclose(f);
+	}
+	size_t at = 0;
+	while (at < text.size()) {
+		const size_t end = std::min(text.find('\n', at), text.size());
+		std::string part[5];
+		size_t from = at;
+		for (int i = 0; i < 5 && from <= end; i++) {
+			const size_t tab = std::min(text.find('\t', from), end);
+			part[i] = text.substr(from, tab - from);
+			from = tab + 1;
+		}
+		if (!part[0].empty()) {
+			keptServers.push_back({ part[0], part[1], part[2], part[3], part[4] });
+		}
+		at = end + 1;
+	}
+	// from before this list was kept: the one sign-in there is
+	const std::string server = jfconf::readFile("/data/jf-server"), token = jfconf::readFile("/data/jf-token");
+	if (keptServers.empty() && !server.empty() && !token.empty()) {
+		keptServers.push_back({ server, "", jfconf::readFile("/data/jf-user"), jfconf::readFile("/data/jf-userid"), token });
+	}
+}
+
+void saveKept() // under authLock
+{
+	std::string text;
+	for (const KeptServer &k : keptServers) {
+		for (const std::string *part : { &k.server, &k.name, &k.user, &k.userId, &k.token }) {
+			for (const char c : *part) {
+				text += c == '\t' || c == '\n' || c == '\r' ? ' ' : c;
+			}
+			text += part == &k.token ? '\n' : '\t';
+		}
+	}
+	jfconf::writeFile("/data/jf-servers", text);
+}
+
+// The newest first
+void keepServer(const std::string &server, const std::string &name, const std::string &user, const std::string &userId, const std::string &token)
+{
+	std::lock_guard<std::mutex> g(authLock);
+	loadKept();
+	KeptServer k{ server, name, user, userId, token };
+	for (size_t i = keptServers.size(); i-- > 0;) {
+		const KeptServer &old = keptServers[i];
+		if (old.server == server && (old.userId == userId || old.token.empty())) {
+			if (k.name.empty()) {
+				k.name = old.name;
+			}
+			keptServers.erase(keptServers.begin() + static_cast<std::ptrdiff_t>(i));
+		}
+	}
+	keptServers.insert(keptServers.begin(), k);
+	if (keptServers.size() > 8) {
+		keptServers.resize(8);
+	}
+	if (serverName.empty()) {
+		serverName = k.name;
+	}
+	saveKept();
+}
+
+void addFound(const FoundServer &s)
+{
+	std::lock_guard<std::mutex> g(authLock);
+	for (const auto &f : foundServers) {
+		if (f.host == s.host && f.port == s.port) {
+			return;
+		}
+	}
+	say("JFGATE: found server %s at %s:%d", s.name.c_str(), s.host.c_str(), s.port);
+	foundServers.push_back(s);
+}
+
+// The networks (as x.y.z.0) this device is on, private ones only
+std::vector<std::uint32_t> homeNetworks()
+{
+	std::vector<std::uint32_t> nets;
+	const auto add = [&nets](std::uint32_t ip) {
+		const bool home = (ip >> 24) == 10 || (ip >> 20) == 0xAC1 || (ip >> 16) == 0xC0A8;
+		const std::uint32_t net = ip & 0xFFFFFF00u;
+		if (home && std::find(nets.begin(), nets.end(), net) == nets.end()) {
+			nets.push_back(net);
+		}
+	};
+#if defined(PS5_HOST_REFERENCE)
+	ifaddrs *all = nullptr;
+	if (::getifaddrs(&all) == 0) {
+		for (const ifaddrs *i = all; i; i = i->ifa_next) {
+			if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT))) {
+				add(ntohl(reinterpret_cast<const sockaddr_in *>(i->ifa_addr)->sin_addr.s_addr));
+			}
+		}
+		::freeifaddrs(all);
+	}
+#endif
+	if (nets.empty()) {
+		// Without a list of the interfaces (the console): the address a socket gets when it is pointed at the outside. This is
+		// UDP and nothing is written to it, so nothing is sent
+		const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+		if (fd >= 0) {
+			sockaddr_in sa;
+			std::memset(&sa, 0, sizeof(sa));
+			sa.sin_family = AF_INET;
+			sa.sin_port = htons(9);
+			sa.sin_addr.s_addr = htonl(0xC0000201u); // 192.0.2.1, an address for documentation: nobody's
+			sockaddr_in own;
+			std::memset(&own, 0, sizeof(own));
+			socklen_t len = sizeof(own);
+			if (::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) == 0 && ::getsockname(fd, reinterpret_cast<sockaddr *>(&own), &len) == 0) {
+				add(ntohl(own.sin_addr.s_addr));
+			}
+			::close(fd);
+		}
+	}
+	return nets;
+}
+
+// A server in a Docker container never hears the broadcast below. So every address of this network is also tried on
+// Jellyfin's own port, a group at a time, and whoever answers is asked whether it is one.
+void knock()
+{
+#if defined(PS5_HOST_REFERENCE)
+	constexpr std::uint32_t group = 254;
+	constexpr int patience = 1200;
+#else
+	constexpr std::uint32_t group = 48; // the console has fewer sockets to give
+	constexpr int patience = 350;
+#endif
+	const std::vector<std::uint32_t> nets = homeNetworks();
+	for (const std::uint32_t net : nets) {
+		std::vector<std::uint32_t> answered;
+		for (std::uint32_t first = 1; first < 255 && !stopRequested; first += group) {
+			std::vector<pollfd> open;
+			std::vector<std::uint32_t> who;
+			for (std::uint32_t h = first; h < std::min<std::uint32_t>(255, first + group); h++) {
+				const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+				if (fd < 0) {
+					break;
+				}
+				::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+				sockaddr_in sa;
+				std::memset(&sa, 0, sizeof(sa));
+				sa.sin_family = AF_INET;
+				sa.sin_port = htons(8096);
+				sa.sin_addr.s_addr = htonl(net | h);
+				if (::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0 && errno != EINPROGRESS) {
+					::close(fd);
+					continue;
+				}
+				open.push_back({ fd, POLLOUT, 0 });
+				who.push_back(net | h);
+			}
+			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(patience);
+			size_t left = open.size();
+			while (left > 0 && !stopRequested && std::chrono::steady_clock::now() < until) {
+				if (::poll(open.data(), open.size(), 100) <= 0) {
+					continue;
+				}
+				for (size_t i = 0; i < open.size(); i++) {
+					if (open[i].fd >= 0 && open[i].revents != 0) {
+						int err = 1;
+						socklen_t len = sizeof(err);
+						::getsockopt(open[i].fd, SOL_SOCKET, SO_ERROR, &err, &len);
+						if (err == 0) {
+							answered.push_back(who[i]);
+						}
+						::close(open[i].fd);
+						open[i].fd = -1; // poll passes over it
+						left--;
+					}
+				}
+			}
+			for (const pollfd &p : open) {
+				if (p.fd >= 0) {
+					::close(p.fd);
+				}
+			}
+		}
+		say("JFGATE: %zu of this network's addresses answer on port 8096", answered.size());
+		for (const std::uint32_t ip : answered) {
+			in_addr a;
+			a.s_addr = htonl(ip);
+			char text[64] = "";
+			::inet_ntop(AF_INET, &a, text, sizeof(text));
+			HttpResponse r;
+			std::memset(&r, 0, sizeof(r));
+			if (stopRequested || http_get(text, 8096, "/System/Info/Public", "", &r) != 0) {
+				continue;
+			}
+			json_object *o = r.status == 200 && r.body ? json_tokener_parse(r.body) : nullptr;
+			http_response_free(&r);
+			if (o && !jstr(o, "Id").empty()) {
+				FoundServer s;
+				s.name = jstr(o, "ServerName");
+				s.host = text;
+				addFound(s);
+			}
+			if (o) {
+				json_object_put(o);
+			}
+		}
+	}
+}
+
 // The broadcast every Jellyfin app sends: servers on the network answer with their name and address
 void discover()
 {
@@ -1308,7 +1758,7 @@ void discover()
 	const char *ask = "who is JellyfinServer?";
 	for (int round = 0; round < 2; round++) {
 		::sendto(fd, ask, std::strlen(ask), 0, reinterpret_cast<sockaddr *>(&to), sizeof(to));
-		for (int waited = 0; waited < 1500 && !stopRequested; ) {
+		for (int waited = 0; waited < 750 && !stopRequested; ) {
 			pollfd p;
 			p.fd = fd;
 			p.events = POLLIN;
@@ -1344,19 +1794,12 @@ void discover()
 				}
 			}
 			json_object_put(o);
-			std::lock_guard<std::mutex> g(authLock);
-			bool dup = false;
-			for (const auto &f : foundServers) {
-				dup = dup || (f.host == s.host && f.port == s.port);
-			}
-			if (!dup) {
-				say("JFGATE: found server %s at %s:%d", s.name.c_str(), s.host.c_str(), s.port);
-				foundServers.push_back(s);
-			}
+			addFound(s);
 			waited += 50;
 		}
 	}
 	::close(fd);
+	knock();
 	discoverState = 2;
 }
 
@@ -1458,8 +1901,23 @@ void rememberSession(const JfSession &s, const std::string &name)
 	jfconf::writeFile("/data/jf-userid", s.user_id);
 	jfconf::writeFile("/data/jf-user", name);
 	std::remove("/data/jf-setup");
-	std::lock_guard<std::mutex> g(authLock);
-	profileName = name;
+	{
+		std::lock_guard<std::mutex> g(authLock);
+		profileName = name;
+	}
+	std::string known;
+	{
+		std::lock_guard<std::mutex> g(authLock);
+		known = serverName;
+	}
+	if (known.empty()) { // a kept sign-in goes straight in: the name is asked for once
+		if (json_object *info = getJson(s, "/System/Info/Public")) {
+			known = jstr(info, "ServerName");
+			json_object_put(info);
+		}
+	}
+	chooserAsked = false;
+	keepServer(jfconf::serverText(), known, name, s.user_id, s.access_token);
 }
 
 // Is a server there, and what does it offer? Fills the server's name, its public profiles and Quick Connect.
@@ -1473,11 +1931,14 @@ bool probeServer(const std::string &host, int port, std::string *why)
 		*why = "Nothing answered at " + jfconf::serverTextOf(host, port);
 		return false;
 	}
+	const std::string hadHost = jfconf::now().host;
+	const int hadPort = jfconf::now().port;
 	jfconf::setServer(host, port);
 	JfSession none;
 	std::memset(&none, 0, sizeof(none));
 	json_object *info = getJson(none, "/System/Info/Public");
 	if (!info) {
+		jfconf::setServer(hadHost, hadPort); // the one before stays
 		{
 			char problem[300];
 			jf_tls_error(problem, sizeof(problem));
@@ -1520,7 +1981,8 @@ bool probeServer(const std::string &host, int port, std::string *why)
 bool acquireSession(JfSession *out)
 {
 	std::string name, why;
-	const bool forced = fileExists("/data/jf-setup");
+	const bool choosing = chooserAsked.load();
+	const bool forced = choosing || fileExists("/data/jf-setup");
 	if (!forced && jfconf::configured()) {
 		const std::string token = jfconf::readFile("/data/jf-token");
 		if (!token.empty() && reachable(jfconf::host(), jfconf::port(), 3000) && signInToken(token, out, &name)) {
@@ -1538,7 +2000,7 @@ bool acquireSession(JfSession *out)
 	}
 	// Needs the screen
 	bool haveServer = false;
-	if (jfconf::configured()) {
+	if (!choosing && jfconf::configured()) {
 		haveServer = probeServer(jfconf::host(), jfconf::port(), &why);
 		if (!haveServer) {
 			setMessage(why);
@@ -1625,6 +2087,38 @@ bool acquireSession(JfSession *out)
 			case 5:
 				discover();
 				break;
+			case 6: {
+				probing = 1;
+				setMessage("");
+				KeptServer k;
+				{
+					std::lock_guard<std::mutex> g(authLock);
+					loadKept();
+					for (const KeptServer &one : keptServers) {
+						if (one.server == job.a && one.userId == job.b) {
+							k = one;
+						}
+					}
+				}
+				std::string host;
+				int port = 8096;
+				jfconf::parseAddress(k.server, 8096, &host, &port);
+				if (k.server.empty() || !probeServer(host, port, &why)) {
+					setMessage(k.server.empty() ? std::string("That server is not in the list any more") : why);
+				} else if (!k.token.empty() && signInToken(k.token, out, &name)) {
+					rememberSession(*out, name);
+					probing = 0;
+					return true;
+				} else {
+					haveServer = true; // the server is there, the sign-in is not good any more: its sign-in page
+					authState = 2;
+					if (!k.token.empty()) {
+						setMessage("Please sign in again: the server has ended the last sign-in");
+					}
+				}
+				probing = 0;
+				break;
+			}
 			}
 			continue;
 		}
@@ -1771,13 +2265,33 @@ void run()
 		// what the player and the screen are waiting for comes first, even while a film plays
 		FavouriteJob job;
 		bool haveJob = false;
+		WatchedJob watchedJob;
+		bool haveWatched = false;
+		PlaybackExtrasJob extrasJob{};
+		bool haveExtras = false;
+		TrickplayJob trickplayJob{};
+		bool haveTrickplay = false;
 		std::string detailsId, seasonsId;
 		SeasonPosterJob posterJob;
 		NextJob nextJob;
 		bool haveNext = false;
 		{
 			std::lock_guard<std::mutex> guard(lock);
-			if (!favouriteJobs.empty()) {
+			if (!playbackExtrasJobs.empty()) {
+				extrasJob = playbackExtrasJobs.front();
+				playbackExtrasJobs.pop_front();
+				haveExtras = true;
+			} else if (!trickplayJobs.empty()) {
+				trickplayJob = std::move(trickplayJobs.front());
+				trickplayJobs.pop_front();
+				trickplayInFlightGeneration = trickplayJob.generation;
+				trickplayInFlightSheet = trickplayJob.sheetIndex;
+				haveTrickplay = true;
+			} else if (!watchedJobs.empty()) {
+				watchedJob = std::move(watchedJobs.front());
+				watchedJobs.pop_front();
+				haveWatched = true;
+			} else if (!favouriteJobs.empty()) {
 				job = favouriteJobs.front();
 				favouriteJobs.pop_front();
 				haveJob = true;
@@ -1795,6 +2309,39 @@ void run()
 				nextJobs.pop_front();
 				haveNext = true;
 			}
+		}
+		if (haveExtras) {
+			fetchPlaybackExtras(session, extrasJob);
+			continue;
+		}
+		if (haveTrickplay) {
+			fetchTrickplaySheet(session, trickplayJob);
+			continue;
+		}
+		if (haveWatched) {
+			const bool success = (watchedJob.watched ? jf_mark_played(&session, watchedJob.id.c_str())
+			                                         : jf_mark_unplayed(&session, watchedJob.id.c_str())) == 0;
+			if (!success)
+				say("JFGATE: could not update watched status: %s", jf_last_error());
+			std::lock_guard<std::mutex> guard(lock);
+			if (success) {
+				seasonCache.clear();
+				for (const auto &category : cats) {
+					for (Entry &entry : category->entries) {
+						if (entry.id == watchedJob.id) {
+							entry.played = watchedJob.watched;
+							entry.position = 0;
+						}
+					}
+				}
+			}
+			JfGateWatchedResult result{};
+			std::snprintf(result.item_id, sizeof(result.item_id), "%s", watchedJob.id.c_str());
+			result.watched = watchedJob.watched ? 1 : 0;
+			result.success = success ? 1 : 0;
+			watchedResults.push_back(result);
+			watchedPending.erase(watchedJob.id);
+			continue;
 		}
 		if (haveJob) {
 			sendFavourite(session, job);
@@ -2039,6 +2586,36 @@ extern "C" void jf_gate_set_favorite(int gateIndex, int on)
 	favouriteJobs.push_back(FavouriteJob{ e.id, on != 0 });
 }
 
+extern "C" int jf_gate_set_watched(int gateIndex, int watched)
+{
+	int cat, pos;
+	if (!sessionReady.load(std::memory_order_acquire) || !locate(gateIndex, &cat, &pos))
+		return 0;
+	std::lock_guard<std::mutex> guard(lock);
+	Category &c = *cats[static_cast<size_t>(cat)];
+	if (c.total < 0 || static_cast<size_t>(pos) >= c.entries.size())
+		return 0;
+	const Entry &entry = c.entries[static_cast<size_t>(pos)];
+	if (entry.id.empty() || entry.id.size() >= sizeof(JfGateWatchedResult::item_id) ||
+	    (entry.kind != "Movie" && entry.kind != "Episode") || watchedPending.count(entry.id))
+		return 0;
+	watchedPending.insert(entry.id);
+	watchedJobs.push_back({entry.id, watched != 0});
+	return 1;
+}
+
+extern "C" int jf_gate_take_watched_result(JfGateWatchedResult *out)
+{
+	if (!out)
+		return 0;
+	std::lock_guard<std::mutex> guard(lock);
+	if (watchedResults.empty())
+		return 0;
+	*out = watchedResults.front();
+	watchedResults.pop_front();
+	return 1;
+}
+
 extern "C" void jf_gate_want(int category, int centre)
 {
 	wantCategory.store(category);
@@ -2073,6 +2650,7 @@ extern "C" int jf_gate_item_meta(int gateIndex, JfGateMeta *out)
 		return 0;
 	}
 	const Entry &e = c.entries[static_cast<size_t>(pos)];
+	out->id = e.id.c_str();
 	out->name = e.name.c_str();
 	out->kind = e.kind.c_str();
 	out->overview = e.overview.c_str();
@@ -2085,6 +2663,7 @@ extern "C" int jf_gate_item_meta(int gateIndex, JfGateMeta *out)
 	out->favorite = e.favorite ? 1 : 0;
 	out->has_poster = e.imageTag.empty() ? 0 : 1;
 	out->watched = e.played ? 1 : 0;
+	out->watched_pending = watchedPending.count(e.id) ? 1 : 0;
 	out->added_days = e.addedDays;
 	out->child_count = e.childCount;
 	return 1;
@@ -2216,11 +2795,28 @@ extern "C" int jf_gate_signout(int forget_server)
 	}
 	worker.join();
 
-	std::remove("/data/jf-token");
-	std::remove("/data/jf-userid");
-	jfconf::writeFile("/data/jf-user", "");
-	jfconf::writeFile("/data/jf-setup", "1"); // the build's own login (config.h) must not sign straight back in
-	if (forget_server) {
+	const bool choose = forget_server == 2; // the chooser: every sign-in is kept, and the one in use can be gone back to
+	if (choose) {
+		chooserAsked = true;
+	} else {
+		{
+			// the server stays in the list, without its sign-in
+			std::lock_guard<std::mutex> g(authLock);
+			loadKept();
+			const std::string server = jfconf::serverText(), userId = jfconf::readFile("/data/jf-userid");
+			for (KeptServer &k : keptServers) {
+				if (k.server == server && k.userId == userId) {
+					k.token.clear();
+				}
+			}
+			saveKept();
+		}
+		std::remove("/data/jf-token");
+		std::remove("/data/jf-userid");
+		jfconf::writeFile("/data/jf-user", "");
+		jfconf::writeFile("/data/jf-setup", "1"); // the build's own login (config.h) must not sign straight back in
+	}
+	if (forget_server == 1) {
 		std::remove("/data/jf-server");
 		jfconf::setServer("", 8096);
 	}
@@ -2232,6 +2828,9 @@ extern "C" int jf_gate_signout(int forget_server)
 		ready.clear();
 		cats.clear();
 		favouriteJobs.clear();
+		watchedJobs.clear();
+		watchedResults.clear();
+		watchedPending.clear();
 		detailsCache.clear();
 		detailsOrder.clear();
 		detailsJobs.clear();
@@ -2240,6 +2839,7 @@ extern "C" int jf_gate_signout(int forget_server)
 		seasonPosterJobs.clear();
 		seasonPosterQueued.clear();
 		nextJobs.clear();
+		++nextSerial;
 		browseStack.clear();
 		if (avatarWaiting) {
 			std::free(avatarPicture.rgba);
@@ -2256,7 +2856,7 @@ extern "C" int jf_gate_signout(int forget_server)
 		quickCode.clear();
 		quickSecret.clear();
 		if (forget_server) {
-			serverName.clear();
+			serverName.clear(); // it is asked for again, for whichever server comes next
 		}
 	}
 	categoryCount = 0;
@@ -2277,7 +2877,7 @@ extern "C" int jf_gate_signout(int forget_server)
 	probing = 0;
 	finished = 0;
 	stopRequested = false;
-	say("JFGATE: signed out%s", forget_server ? " and forgot the server" : "");
+	say("JFGATE: %s", choose ? "choosing a server" : forget_server ? "signed out and forgot the server" : "signed out");
 	worker = std::thread(run);
 	return 1;
 }
@@ -2336,6 +2936,10 @@ extern "C" void jf_gate_auth_text(int which, char *out, int size)
 		copyOut(base + "/web/#/quickconnect", out, size);
 		return;
 	}
+	if (which == 5) {
+		copyOut(jfconf::readFile("/data/jf-server") + "|" + jfconf::readFile("/data/jf-userid"), out, size);
+		return;
+	}
 	std::lock_guard<std::mutex> g(authLock);
 	copyOut(which == 0 ? authMessage : which == 1 ? serverName : which == 2 ? profileName : quickCode, out, size);
 }
@@ -2361,6 +2965,46 @@ extern "C" int jf_gate_auth_found(int index, char *name, int nameSize, char *hos
 		}
 	}
 	return static_cast<int>(foundServers.size());
+}
+
+extern "C" int jf_gate_auth_kept(int index, JfGateKept *out)
+{
+	const std::string server = jfconf::readFile("/data/jf-server"), userId = jfconf::readFile("/data/jf-userid");
+	std::lock_guard<std::mutex> g(authLock);
+	loadKept();
+	if (out && index >= 0 && index < static_cast<int>(keptServers.size())) {
+		const KeptServer &k = keptServers[static_cast<size_t>(index)];
+		std::memset(out, 0, sizeof(*out));
+		copyOut(k.server, out->server, sizeof(out->server));
+		copyOut(k.name, out->name, sizeof(out->name));
+		copyOut(k.user, out->user, sizeof(out->user));
+		copyOut(k.userId, out->user_id, sizeof(out->user_id));
+		out->signed_in = !k.token.empty();
+		out->current = out->signed_in && k.server == server && k.userId == userId;
+	}
+	return static_cast<int>(keptServers.size());
+}
+
+extern "C" void jf_gate_auth_use_kept(const char *server, const char *user_id)
+{
+	AuthJob j;
+	j.kind = 6;
+	j.a = server ? server : "";
+	j.b = user_id ? user_id : "";
+	probing = 1;
+	queueAuth(j);
+}
+
+extern "C" void jf_gate_auth_forget_kept(const char *server, const char *user_id)
+{
+	std::lock_guard<std::mutex> g(authLock);
+	loadKept();
+	for (size_t i = keptServers.size(); i-- > 0;) {
+		if (keptServers[i].server == server && keptServers[i].userId == user_id) {
+			keptServers.erase(keptServers.begin() + static_cast<std::ptrdiff_t>(i));
+		}
+	}
+	saveKept();
 }
 
 extern "C" void jf_gate_auth_discover(void)
@@ -2438,6 +3082,126 @@ bool jf_gate_session(JfSession *out)
 	}
 	*out = gSession;
 	return true;
+}
+
+extern "C" void jf_gate_playback_extras_request(int gateIndex, const char *itemId, const char *mediaSourceId)
+{
+	if (gateIndex < 0 || !itemId || !*itemId) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (currentPlaybackIndex >= 0 && currentPlaybackIndex != gateIndex) {
+		return;
+	}
+	const std::string source = mediaSourceId ? mediaSourceId : "";
+	if (playbackExtras.have && playbackExtras.value.gate_index == gateIndex &&
+		playbackExtras.itemId == itemId && playbackExtras.mediaSourceId == source) {
+		return;
+	}
+	currentPlaybackIndex = gateIndex;
+	playbackExtrasJobs.clear();
+	trickplayJobs.clear();
+	trickplaySheetStates.clear();
+	for (const JfGateTrickplayImage &image : trickplayReady) {
+		std::free(image.rgba);
+	}
+	trickplayReady.clear();
+	++playbackGeneration;
+	playbackExtras = {};
+	playbackExtras.have = true;
+	playbackExtras.generation = playbackGeneration;
+	playbackExtras.itemId = itemId;
+	playbackExtras.mediaSourceId = source;
+	playbackExtras.value.gate_index = gateIndex;
+	playbackExtras.value.state = 0;
+	playbackExtrasJobs.push_back({ gateIndex, itemId, source, playbackGeneration });
+}
+
+extern "C" int jf_gate_playback_extras_get(int gateIndex, JfGatePlaybackExtras *out)
+{
+	if (!out) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (!playbackExtras.have || playbackExtras.value.gate_index != gateIndex) {
+		return 0;
+	}
+	*out = playbackExtras.value;
+	return 1;
+}
+
+extern "C" void jf_gate_playback_extras_clear(void)
+{
+	std::lock_guard<std::mutex> guard(lock);
+	++playbackGeneration;
+	currentPlaybackIndex = -1;
+	playbackExtras = {};
+	playbackExtrasJobs.clear();
+	trickplayJobs.clear();
+	trickplaySheetStates.clear();
+	trickplayInFlightSheet = -1;
+	trickplayInFlightGeneration = -1;
+	for (const JfGateTrickplayImage &image : trickplayReady) {
+		std::free(image.rgba);
+	}
+	trickplayReady.clear();
+}
+
+extern "C" void jf_gate_trickplay_request(int gateIndex, int sheetIndex)
+{
+	if (sheetIndex < 0) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (!playbackExtras.have || playbackExtras.value.state != 1 ||
+		playbackExtras.value.gate_index != gateIndex || currentPlaybackIndex != gateIndex) {
+		return;
+	}
+	jfp::TrickplayInfo info;
+	info.width = playbackExtras.value.trickplay_width;
+	info.height = playbackExtras.value.trickplay_height;
+	info.tileWidth = playbackExtras.value.trickplay_tile_width;
+	info.tileHeight = playbackExtras.value.trickplay_tile_height;
+	info.thumbnailCount = playbackExtras.value.trickplay_count;
+	info.interval = playbackExtras.value.trickplay_interval;
+	info.mediaSourceId = playbackExtras.value.trickplay_media_source_id;
+	if (!info.valid()) {
+		return;
+	}
+	const int perSheet = info.tileWidth * info.tileHeight;
+	const int sheetCount = (info.thumbnailCount + perSheet - 1) / perSheet;
+	if (sheetIndex >= sheetCount || trickplayStateLocked(sheetIndex) != 0) {
+		return;
+	}
+	if (!trickplayJobs.empty()) {
+		removeTrickplayStateLocked(trickplayJobs.front().sheetIndex);
+		trickplayJobs.clear();
+	}
+	setTrickplayStateLocked(sheetIndex, 1);
+	trickplayJobs.push_back({ gateIndex, sheetIndex, playbackGeneration, playbackExtras.itemId, std::move(info) });
+}
+
+extern "C" int jf_gate_trickplay_take(JfGateTrickplayImage *out)
+{
+	if (!out) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> guard(lock);
+	if (trickplayReady.empty()) {
+		return 0;
+	}
+	*out = trickplayReady.front();
+	trickplayReady.pop_front();
+	return 1;
+}
+
+extern "C" void jf_gate_trickplay_forget(int gateIndex, int sheetIndex)
+{
+	std::lock_guard<std::mutex> guard(lock);
+	if (currentPlaybackIndex == gateIndex &&
+		!(trickplayInFlightGeneration == playbackGeneration && trickplayInFlightSheet == sheetIndex)) {
+		removeTrickplayStateLocked(sheetIndex);
+	}
 }
 
 const char *jf_gate_item_id(int index)
@@ -2650,24 +3414,25 @@ extern "C" int jf_gate_browse_back(void)
 extern "C" void jf_gate_next_request(int gateIndex)
 {
 	int cat, pos;
+	std::lock_guard<std::mutex> guard(lock);
+	++nextSerial;
+	nextJobs.clear();
 	nextIndex.store(-1);
 	if (!locate(gateIndex, &cat, &pos)) {
-		nextState.store(-1);
+		nextState.store(-2);
 		return;
 	}
-	std::lock_guard<std::mutex> guard(lock);
 	const Category &c = *cats[static_cast<size_t>(cat)];
 	if (c.total < 0 || static_cast<size_t>(pos) >= c.entries.size()) {
-		nextState.store(-1);
+		nextState.store(-2);
 		return;
 	}
 	const Entry &e = c.entries[static_cast<size_t>(pos)];
 	if (e.kind != "Episode" || e.seriesId.empty()) {
-		nextState.store(-1);
+		nextState.store(-2);
 		return;
 	}
-	nextJobs.clear();
-	nextJobs.push_back(NextJob{ e.seriesId, e.id });
+	nextJobs.push_back(NextJob{ e.seriesId, e.id, nextSerial });
 	nextState.store(1);
 }
 
@@ -2684,6 +3449,7 @@ extern "C" int jf_gate_next_index(void)
 extern "C" void jf_gate_next_cancel(void)
 {
 	std::lock_guard<std::mutex> guard(lock);
+	++nextSerial;
 	nextJobs.clear();
 	nextState.store(0);
 	nextIndex.store(-1);

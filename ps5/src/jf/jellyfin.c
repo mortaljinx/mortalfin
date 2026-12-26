@@ -462,6 +462,15 @@ int jf_get_playback_info(
     const char *item_id,
     JfPlayback *playback)
 {
+    return jf_get_playback_info_for(session, item_id, NULL, playback);
+}
+
+int jf_get_playback_info_for(
+    const JfSession *session,
+    const char *item_id,
+    const char *body,
+    JfPlayback *playback)
+{
     char auth[4096];
 
     auth_header(
@@ -482,6 +491,9 @@ int jf_get_playback_info(
         item_id,
         session->user_id);
 
+    if (body)
+        snprintf(path, sizeof(path), "/Items/%s/PlaybackInfo", item_id);
+
     HttpResponse r;
 
     if (http_post_json(
@@ -489,7 +501,7 @@ int jf_get_playback_info(
             jf_port,
             path,
             auth,
-            "{}",
+            body ? body : "{}",
             &r) != 0) {
 
         set_error(
@@ -856,11 +868,14 @@ int jf_report_playing(
         "\"PositionTicks\":%lld,"
         "\"CanSeek\":true,"
         "\"IsPaused\":false,"
+        "\"PlayMethod\":\"%s\",\"MediaSourceId\":\"%s\","
         "\"IsMuted\":false"
         "}",
         item_id,
         playback->play_session_id,
-        (long long)position_ticks);
+        (long long)position_ticks,
+        playback->converted ? "Transcode" : "DirectPlay",
+        playback->media_source_id);
 
     HttpResponse r;
 
@@ -934,12 +949,15 @@ int jf_report_progress(
         "\"PositionTicks\":%lld,"
         "\"CanSeek\":true,"
         "\"IsPaused\":%s,"
+        "\"PlayMethod\":\"%s\",\"MediaSourceId\":\"%s\","
         "\"IsMuted\":false"
         "}",
         item_id,
         playback->play_session_id,
         (long long)position_ticks,
-        paused ? "true" : "false");
+        paused ? "true" : "false",
+        playback->converted ? "Transcode" : "DirectPlay",
+        playback->media_source_id);
 
     HttpResponse r;
 
@@ -1046,4 +1064,107 @@ int jf_report_stopped(
     http_response_free(&r);
 
     return 0;
+}
+
+/* An id goes into a URL path as it is, so it may only hold what the server's ids hold. */
+static int safe_path_segment(const char *s)
+{
+    if (!s || !*s) {
+        return 0;
+    }
+    for (; *s; ++s) {
+        const char c = *s;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int jf_set_played(const JfSession *session, const char *item_id, int played)
+{
+    if (!session || !session->user_id[0] || !item_id || !*item_id) {
+        set_error("Cannot change watched status without a user and item");
+        return -1;
+    }
+    if (!safe_path_segment(session->user_id) || !safe_path_segment(item_id)) {
+        set_error("Cannot change watched status: the item id is not valid");
+        return -1;
+    }
+
+    char auth[4096];
+    auth_header(session, auth, sizeof(auth));
+    char path[1024];
+    snprintf(path, sizeof(path), "/Users/%s/PlayedItems/%s", session->user_id, item_id);
+    HttpResponse response;
+    const int result = played ? http_post_json(jf_host, jf_port, path, auth, "{}", &response)
+                              : http_delete(jf_host, jf_port, path, auth, &response);
+    if (result != 0) {
+        set_error("Watched status request failed");
+        return -1;
+    }
+    if (response.status < 200 || response.status >= 300) {
+        say("Jellyfin watched status HTTP %d\n", response.status);
+        http_response_free(&response);
+        set_error("The server could not change the item's watched status");
+        return -1;
+    }
+    http_response_free(&response);
+    return 0;
+}
+
+int jf_mark_played(const JfSession *session, const char *item_id)
+{
+    return jf_set_played(session, item_id, 1);
+}
+
+int jf_mark_unplayed(const JfSession *session, const char *item_id)
+{
+    return jf_set_played(session, item_id, 0);
+}
+
+int jf_stop_converting(const JfSession *session, const JfPlayback *playback)
+{
+    if (!session || !playback || !safe_path_segment(playback->play_session_id))
+        return -1;
+    char auth[4096];
+    auth_header(session, auth, sizeof(auth));
+    char path[1024];
+    snprintf(path, sizeof(path), "/Videos/ActiveEncodings?deviceId=%s&playSessionId=%s", JF_DEVICE_ID, playback->play_session_id);
+    HttpResponse r;
+    if (http_delete(jf_host, jf_port, path, auth, &r) != 0)
+        return -1;
+    const int good = r.status >= 200 && r.status < 300;
+    http_response_free(&r);
+    return good ? 0 : -1;
+}
+
+int jf_converting_with(const JfSession *session, char *codec, int codec_size, char *engine, int engine_size, int *width, int *height, long long *bitrate)
+{
+    codec[0] = engine[0] = 0;
+    char auth[4096];
+    auth_header(session, auth, sizeof(auth));
+    char path[512];
+    snprintf(path, sizeof(path), "/Sessions?deviceId=%s", JF_DEVICE_ID);
+    HttpResponse r;
+    if (http_get(jf_host, jf_port, path, auth, &r) != 0)
+        return -1;
+    struct json_object *root = r.status == 200 && r.body ? json_tokener_parse(r.body) : NULL;
+    http_response_free(&r);
+    int found = -1;
+    const size_t n = root && json_object_is_type(root, json_type_array) ? json_object_array_length(root) : 0;
+    for (size_t i = 0; i < n && found != 0; i++) {
+        struct json_object *info = NULL, *v = NULL;
+        if (!json_object_object_get_ex(json_object_array_get_idx(root, i), "TranscodingInfo", &info) || !info)
+            continue;
+        found = 0;
+        snprintf(codec, (size_t)codec_size, "%s", obj_string(info, "VideoCodec"));
+        snprintf(engine, (size_t)engine_size, "%s", obj_string(info, "HardwareAccelerationType"));
+        *width = json_object_object_get_ex(info, "Width", &v) ? json_object_get_int(v) : 0;
+        *height = json_object_object_get_ex(info, "Height", &v) ? json_object_get_int(v) : 0;
+        *bitrate = json_object_object_get_ex(info, "Bitrate", &v) ? json_object_get_int64(v) : 0;
+    }
+    if (root)
+        json_object_put(root);
+    return found;
 }

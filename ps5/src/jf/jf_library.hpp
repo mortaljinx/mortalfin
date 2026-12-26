@@ -49,6 +49,7 @@ struct Item
     bool hasPoster = false; // cover is this title's own picture
     bool favorite = false;  // a favourite of the user's, on the server too
     bool watched = false;   // the server's played flag
+    bool watchedPending = false;
     bool fresh = false;     // added to the server within the last two weeks
     char letter = '#';
     // Picture and sound flags, filled in once the server's full details are in (see JfGateDetails)
@@ -58,6 +59,7 @@ struct Item
     bool detailed = false;
     std::string titleText, kindText, overviewText, runtimeText;
     std::string kindRaw;   // the server's type: Movie, Series, Season, Episode, BoxSet ...
+    std::string id;
     std::string countText; // "3 seasons", "10 episodes", "4 titles": what a series, season or collection holds
 
     // Points the strings above at the std::strings below; call after filling them in
@@ -146,6 +148,16 @@ inline std::vector<FavouriteRequest> &favouriteRequests()
     static std::vector<FavouriteRequest> instance;
     return instance;
 }
+inline std::string &actionNotice()
+{
+    static std::string instance;
+    return instance;
+}
+inline std::uint64_t &watchedRevision()
+{
+    static std::uint64_t instance = 0;
+    return instance;
+}
 struct ViewRequest
 {
     int category;
@@ -167,6 +179,18 @@ inline int &searchSerial()
 {
     static int instance = 0;
     return instance;
+}
+// Settings > Appearance: what the wheel and the pages show
+struct Look
+{
+    bool critics = true; // Rotten Tomatoes percentages
+    bool viewers = true; // stars and marks out of ten
+    bool qr = true;      // the code to scan in the corner of the wheel
+};
+inline Look &look()
+{
+    static Look value;
+    return value;
 }
 // The Discover tab (Seerr): switched on in Settings; the tab is the current one; the page (not the tabs) has the pad;
 // the page wants the pad given back to the tabs; the program asks the design to leave the tab (Seerr off, signed out)
@@ -208,6 +232,12 @@ struct CastRequest
 inline CastRequest &castRequest()
 {
     static CastRequest value;
+    return value;
+}
+// Settings > Seerr > Address / Account was left without signing in: the program opens Settings again, where it was
+inline bool &discoverSettings()
+{
+    static bool value = false;
     return value;
 }
 inline bool &discoverLeave()

@@ -496,3 +496,27 @@ audio_stop(void)
    audio_port = -1;
    audio_channels = 2;
 }
+
+bool
+platform_remote(void)
+{
+   return false;
+}
+
+int
+platform_play_pause(void)
+{
+   return 0;
+}
+
+void
+platform_keep_awake(bool on)
+{
+   (void)on;
+}
+
+double
+platform_sound_delay(void)
+{
+   return 0.0;
+}

@@ -30,7 +30,7 @@ def main():
         "titleid": title_id,
         "name": name,
         "kind": "app",
-        "description": "A native Jellyfin client for the PS5 with a cover-wheel interface, HDR and surround sound passthrough. Beta.",
+        "description": "A native Jellyfin client for the PS5 with a cover-wheel interface, HDR and surround sound passthrough.",
         "license": "GPL-3.0",
         "author": args.author,
         "version": args.version,

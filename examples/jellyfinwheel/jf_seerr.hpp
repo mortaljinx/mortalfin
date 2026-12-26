@@ -3,6 +3,7 @@
 // (or an IP with the site name after a slash for a reverse proxy: 192.168.1.10:80/seerr.mydomain.com).
 // Needs kit.hpp and jf_gate.h before it, and json-c. Posters come through Seerr's /imageproxy.
 #pragma once
+#include "jf_style.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -308,6 +309,8 @@ struct Card {
 	std::string title, year, overview, posterPath;
 	std::string character; // a cast card: the role; a card on an actor's page: the role they played
 	int status{ 1 };      // Seerr's media status: 1 unknown (not requested), 2 pending, 3 processing, 4 partly available, 5 available
+	int status4k{ 1 };    // the same for the 4K copy, which Seerr keeps count of apart
+	bool fourK{ false };  // My Requests only: the request is for 4K (status is then the 4K copy's)
 	int requestState{ 0 }; // My Requests only: the request's own status (1 awaiting approval, 2 approved, 3 declined)
 	bool asking{ false };
 	int texState{ 0 };    // 0 none yet, 1 being fetched, 2 on the screen's hands, 3 none to be had
@@ -322,6 +325,7 @@ struct Row {
 	std::string defaultType;
 	bool mine{ false };
 	bool search{ false };
+	std::string mdb;      // an MDBList list: the items endpoint, without the key (empty for every other row)
 	std::vector<Card> cards;
 	int page{ 0 }, pages{ 1 };
 	int loading{ 0 };     // a fetch is under way
@@ -346,8 +350,23 @@ struct Picture {
 	unsigned char *rgba{ nullptr };
 };
 
+// One way to ask for a title: the plain ones leave the quality to Seerr's own settings, the others name a quality
+// profile of Radarr or Sonarr (Seerr lets administrators and people with "advanced requests" do that)
+struct Choice {
+	std::string group, label, detail;
+	bool fourK{ false }, plain{ true };
+	long long server{ -1 }, profile{ -1 };
+	int act{ 0 }; // in the panel: 0 request it so, 1 cancel the request (HD, or 4K with fourK), 2 disconnect, 3 nothing
+};
+struct Choices {
+	int state{ 0 }; // 0 not asked, 1 being asked, 2 here, 3 not to be had (a plain request it is)
+	bool fourK[2]{ false, false }; // movies, series: this user may ask for 4K
+	std::vector<Choice> list[2];
+};
+
 struct State {
 	std::mutex m;
+	Choices choices;
 	std::string host;
 	int port{ 5055 };
 	std::string cookie;
@@ -462,29 +481,6 @@ inline void startLogin(const std::string &host, int port, const std::string &use
 	}).detach();
 }
 
-inline void rowsReset()
-{
-	State &s = state();
-	std::lock_guard<std::mutex> g(s.m);
-	s.rows.clear();
-	s.stack.clear();
-	auto add = [&](const char *name, const char *path, const char *type, bool mine) {
-		Row r;
-		r.uid = s.nextUid++;
-		r.name = name;
-		r.path = path;
-		r.defaultType = type;
-		r.mine = mine;
-		s.rows.push_back(r);
-	};
-	add("Trending", "/api/v1/discover/trending", "", false);
-	add("My Requests", "/api/v1/request", "", true);
-	add("Popular Movies", "/api/v1/discover/movies", "movie", false);
-	add("Popular Series", "/api/v1/discover/tv", "tv", false);
-	add("Upcoming Movies", "/api/v1/discover/movies/upcoming", "movie", false);
-	add("Upcoming Series", "/api/v1/discover/tv/upcoming", "tv", false);
-}
-
 // Cards from a "results" array (discover, trending, search); people are skipped
 inline void cardsFrom(json_object *list, const std::string &defaultType, std::vector<Card> *out)
 {
@@ -508,11 +504,336 @@ inline void cardsFrom(json_object *list, const std::string &defaultType, std::ve
 		c.posterPath = jstr(o, "posterPath");
 		if (json_object *info = jget(o, "mediaInfo")) {
 			c.status = std::max(1, static_cast<int>(jint(info, "status")));
+			c.status4k = std::max(1, static_cast<int>(jint(info, "status4k")));
 		}
 		if (!c.title.empty() && c.id > 0) {
 			out->push_back(c);
 		}
 	}
+}
+
+// ---- MDBList: curated lists (mdblist.com) shown as Discover rows, each title looked up in Seerr so it can be requested ----
+
+inline std::string readBig(const char *path)
+{
+	std::string out;
+	if (FILE *f = std::fopen(path, "rb")) {
+		char buf[1024];
+		size_t n;
+		while (out.size() < 4096 && (n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+			out.append(buf, n);
+		}
+		std::fclose(f);
+	}
+	return out;
+}
+
+inline bool mdbSegmentOk(const std::string &t)
+{
+	if (t.empty() || t.size() > 80) {
+		return false;
+	}
+	for (unsigned char c : t) {
+		if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-')) {
+			return false;
+		}
+	}
+	return t != "." && t != "..";
+}
+
+// "https://mdblist.com/lists/user/slug", "mdblist.com/lists/user/slug", "user/slug" or a number -> the items path and a row name
+inline bool mdbParse(std::string text, std::string *path, std::string *name)
+{
+	while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+		text.pop_back();
+	}
+	while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+		text.erase(text.begin());
+	}
+	const size_t q = text.find_first_of("?#");
+	if (q != std::string::npos) {
+		text.resize(q);
+	}
+	while (!text.empty() && text.back() == '/') {
+		text.pop_back();
+	}
+	const size_t at = text.find("mdblist.com/");
+	if (at != std::string::npos) {
+		text = text.substr(at + 12);
+	}
+	if (text.rfind("lists/", 0) == 0) {
+		text = text.substr(6);
+	}
+	std::vector<std::string> parts;
+	size_t from = 0;
+	while (true) {
+		const size_t slash = text.find('/', from);
+		parts.push_back(text.substr(from, slash == std::string::npos ? std::string::npos : slash - from));
+		if (slash == std::string::npos) {
+			break;
+		}
+		from = slash + 1;
+	}
+	if (!parts.empty() && parts.back() == "json") {
+		parts.pop_back();
+	}
+	std::string slug;
+	if (parts.size() == 1 && !parts[0].empty() && parts[0].find_first_not_of("0123456789") == std::string::npos && parts[0].size() < 10) {
+		*path = "/lists/" + parts[0] + "/items";
+		*name = "MDBList " + parts[0];
+		return true;
+	}
+	if (parts.size() != 2 || !mdbSegmentOk(parts[0]) || !mdbSegmentOk(parts[1])) {
+		return false;
+	}
+	*path = "/lists/" + parts[0] + "/" + parts[1] + "/items";
+	slug = parts[1];
+	std::string pretty;
+	bool up = true;
+	for (char c : slug) {
+		if (c == '-' || c == '_') {
+			pretty += ' ';
+			up = true;
+		} else {
+			pretty += up ? static_cast<char>(std::toupper(static_cast<unsigned char>(c))) : c;
+			up = false;
+		}
+	}
+	*name = pretty;
+	return true;
+}
+
+inline std::string mdbNormal(const std::string &t)
+{
+	std::string out;
+	for (unsigned char c : t) {
+		if (std::isalnum(c)) {
+			out += static_cast<char>(std::tolower(c));
+		}
+	}
+	return out;
+}
+
+// The same film: equal names, or the same year and one name starting the other ("Dune" / "Dune: Part Two" are not, years differ)
+inline bool mdbSameTitle(const std::string &a, const std::string &yearA, const std::string &b, const std::string &yearB)
+{
+	const std::string x = mdbNormal(a), y = mdbNormal(b);
+	if (x.empty() || y.empty()) {
+		return false;
+	}
+	if (x == y) {
+		return yearA.empty() || yearB.empty() || yearA == yearB;
+	}
+	if (yearA.empty() || yearA != yearB) {
+		return false;
+	}
+	const std::string &shorter = x.size() < y.size() ? x : y;
+	const std::string &longer = x.size() < y.size() ? y : x;
+	return shorter.size() >= 4 && longer.compare(0, shorter.size(), shorter) == 0;
+}
+
+inline std::vector<std::string> mdbLists()
+{
+	std::vector<std::string> out;
+	const std::string all = readBig("/data/jf-mdblist-lists");
+	size_t from = 0;
+	while (from < all.size() && out.size() < 8) {
+		size_t end = all.find('\n', from);
+		if (end == std::string::npos) {
+			end = all.size();
+		}
+		std::string line = all.substr(from, end - from);
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+			line.pop_back();
+		}
+		std::string path, name;
+		if (!line.empty() && mdbParse(line, &path, &name)) {
+			out.push_back(line);
+		}
+		from = end + 1;
+	}
+	return out;
+}
+
+inline void mdbAddRows(State &s)
+{
+	for (const std::string &line : mdbLists()) {
+		Row r;
+		std::string path, name;
+		if (!mdbParse(line, &path, &name)) {
+			continue;
+		}
+		r.uid = s.nextUid++;
+		r.name = name;
+		r.path = path;
+		r.mdb = path;
+		s.rows.push_back(r);
+	}
+}
+
+// Fills the card from a Seerr detail answer
+inline bool mdbCardFromDetail(const std::string &body, const std::string &type, const std::string &title, const std::string &year, Card *c)
+{
+	json_object *t = json_tokener_parse(body.c_str());
+	if (!t) {
+		return false;
+	}
+	const std::string name = type == "movie" ? jstr(t, "title") : jstr(t, "name");
+	const std::string date = type == "movie" ? jstr(t, "releaseDate") : jstr(t, "firstAirDate");
+	const std::string y = date.size() >= 4 ? date.substr(0, 4) : std::string();
+	const bool ok = mdbSameTitle(name, y, title, year) || mdbSameTitle(jstr(t, type == "movie" ? "originalTitle" : "originalName"), y, title, year);
+	if (ok) {
+		c->id = jint(t, "id");
+		c->type = type;
+		c->title = name;
+		c->year = y;
+		c->overview = jstr(t, "overview");
+		c->posterPath = jstr(t, "posterPath");
+		if (json_object *info = jget(t, "mediaInfo")) {
+			c->status = std::max(1, static_cast<int>(jint(info, "status")));
+			c->status4k = std::max(1, static_cast<int>(jint(info, "status4k")));
+		}
+	}
+	json_object_put(t);
+	return ok && c->id > 0;
+}
+
+// One page (twenty titles) of an MDBList list. problem is set when nothing could be had; unresolved titles are skipped.
+inline void mdbFetch(const std::string &host, int port, const std::string &cookie, const std::string &listPath, int page,
+	std::vector<Card> *found, int *raw, std::string *problem)
+{
+	const std::string key = readText("/data/jf-mdblist-key");
+	if (key.empty()) {
+		*problem = ::jfremote::words("No MDBList key yet. Press R3 to add one");
+		return;
+	}
+	Http r;
+	const std::string url = listPath + "?apikey=" + urlEncode(key) + "&limit=20&offset=" + std::to_string((page - 1) * 20);
+	if (!request("https://api.mdblist.com", 443, "GET", url, "", "", &r)) {
+		*problem = "MDBList did not answer";
+		return;
+	}
+	if (r.status == 401 || r.status == 403) {
+		*problem = ::jfremote::words("MDBList did not accept the key. Press R3 to enter it again");
+		return;
+	}
+	if (r.status == 404) {
+		*problem = "MDBList has no such list";
+		return;
+	}
+	if (r.status == 429) {
+		*problem = "MDBList daily limit reached";
+		return;
+	}
+	if (r.status != 200) {
+		*problem = "MDBList said no (HTTP " + std::to_string(r.status) + ")";
+		return;
+	}
+	json_object *root = json_tokener_parse(r.body.c_str());
+	if (!root) {
+		*problem = "MDBList's answer was unreadable";
+		return;
+	}
+	struct Item {
+		long long rank{ 0 }, id{ 0 }, tmdb{ 0 };
+		std::string type, title, year;
+	};
+	std::vector<Item> items;
+	auto take = [&](json_object *list, const char *kind) {
+		const int n = (list && json_object_is_type(list, json_type_array)) ? static_cast<int>(json_object_array_length(list)) : 0;
+		for (int i = 0; i < n; i++) {
+			json_object *o = json_object_array_get_idx(list, i);
+			Item it;
+			it.rank = jint(o, "rank");
+			it.id = jint(o, "id");
+			it.tmdb = jint(o, "tmdb_id");
+			std::string t = jstr(o, "mediatype");
+			it.type = !t.empty() ? t : kind;
+			it.type = it.type == "show" || it.type == "tv" ? "tv" : "movie";
+			it.title = jstr(o, "title");
+			it.year = std::to_string(jint(o, "release_year"));
+			if (it.year == "0") {
+				it.year.clear();
+			}
+			items.push_back(it);
+		}
+	};
+	if (json_object_is_type(root, json_type_array)) {
+		take(root, "movie");
+	} else {
+		take(jget(root, "movies"), "movie");
+		take(jget(root, "shows"), "tv");
+	}
+	json_object_put(root);
+	std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.rank < b.rank; });
+	*raw = static_cast<int>(items.size());
+	int failures = 0;
+	for (const Item &it : items) {
+		if (it.title.empty() || failures >= 3) {
+			continue;
+		}
+		Card c;
+		bool ok = false;
+		long long tries[2] = { it.tmdb, it.id };
+		for (int k = 0; k < 2 && !ok; k++) {
+			if (tries[k] <= 0 || (k == 1 && tries[1] == tries[0])) {
+				continue;
+			}
+			Http d;
+			if (!request(host, port, "GET", "/api/v1/" + it.type + "/" + std::to_string(tries[k]), cookie, "", &d)) {
+				failures++;
+				break;
+			}
+			failures = 0;
+			ok = d.status == 200 && mdbCardFromDetail(d.body, it.type, it.title, it.year, &c);
+		}
+		if (!ok && failures == 0) {
+			Http q;
+			if (request(host, port, "GET", "/api/v1/search?query=" + urlEncode(it.title), cookie, "", &q) && q.status == 200) {
+				if (json_object *root2 = json_tokener_parse(q.body.c_str())) {
+					std::vector<Card> hits;
+					cardsFrom(jget(root2, "results"), it.type, &hits);
+					json_object_put(root2);
+					for (const Card &h : hits) {
+						if (h.type == it.type && mdbSameTitle(h.title, h.year, it.title, it.year)) {
+							c = h;
+							ok = true;
+							break;
+						}
+					}
+				}
+			} else {
+				failures++;
+			}
+		}
+		if (ok) {
+			found->push_back(c);
+		}
+	}
+}
+
+inline void rowsReset()
+{
+	State &s = state();
+	std::lock_guard<std::mutex> g(s.m);
+	s.rows.clear();
+	s.stack.clear();
+	auto add = [&](const char *name, const char *path, const char *type, bool mine) {
+		Row r;
+		r.uid = s.nextUid++;
+		r.name = name;
+		r.path = path;
+		r.defaultType = type;
+		r.mine = mine;
+		s.rows.push_back(r);
+	};
+	add("Trending", "/api/v1/discover/trending", "", false);
+	add("My Requests", "/api/v1/request", "", true);
+	add("Popular Movies", "/api/v1/discover/movies", "movie", false);
+	add("Popular Series", "/api/v1/discover/tv", "tv", false);
+	add("Upcoming Movies", "/api/v1/discover/movies/upcoming", "movie", false);
+	add("Upcoming Series", "/api/v1/discover/tv/upcoming", "tv", false);
+	mdbAddRows(s);
 }
 
 // Fetches the next page of a row (My Requests fetches its twenty newest, with their titles looked up)
@@ -522,6 +843,7 @@ inline void startRow(int uid)
 	std::string host, cookie, path, defType;
 	int port, page;
 	bool mine, search;
+	std::string mdb;
 	long long me;
 	{
 		std::lock_guard<std::mutex> g(s.m);
@@ -544,16 +866,21 @@ inline void startRow(int uid)
 		page = row->page + 1;
 		mine = row->mine;
 		search = row->search;
+		mdb = row->mdb;
 		me = s.myUserId;
 	}
-	std::thread([uid, host, port, cookie, path, defType, page, mine, search, me]() {
+	std::thread([uid, host, port, cookie, path, defType, page, mine, search, mdb, me]() {
 		State &st = state();
 		std::vector<Card> found;
 		int pages = 1;
 		std::string problem;
 		bool unauthorised = false;
 		long long userId = me;
-		if (mine) {
+		int mdbRaw = 0;
+		if (!mdb.empty()) {
+			mdbFetch(host, port, cookie, mdb, page, &found, &mdbRaw, &problem);
+			pages = mdbRaw >= 20 ? page + 1 : page;
+		} else if (mine) {
 			if (userId <= 0) {
 				Http who;
 				if (request(host, port, "GET", "/api/v1/auth/me", cookie, "", &who) && who.status == 200) {
@@ -581,7 +908,9 @@ inline void startRow(int uid)
 						c.type = jstr(o, "type");
 						c.id = jint(media, "tmdbId");
 						c.requestState = static_cast<int>(jint(o, "status"));
-						c.status = std::max(1, static_cast<int>(jint(media, "status")));
+						json_object *is4k = jget(o, "is4k");
+						c.fourK = is4k && json_object_get_boolean(is4k);
+						c.status = std::max(1, static_cast<int>(jint(media, c.fourK ? "status4k" : "status")));
 						if ((c.type != "movie" && c.type != "tv") || c.id <= 0) {
 							continue;
 						}
@@ -636,6 +965,7 @@ inline void startRow(int uid)
 				row.failed = true;
 			} else if (!problem.empty()) {
 				row.failed = true;
+				row.note = problem; // the row says why, rather than a message that is gone in a moment
 				st.message = problem;
 			} else {
 				row.page = mine ? 1 : page;
@@ -643,14 +973,14 @@ inline void startRow(int uid)
 				for (Card &c : found) {
 					bool have = false;
 					for (const Card &old : row.cards) {
-						have = have || (old.id == c.id && old.type == c.type);
+						have = have || (old.id == c.id && old.type == c.type && old.fourK == c.fourK);
 					}
 					if (!have) {
 						row.cards.push_back(c);
 					}
 				}
 				if (row.cards.empty()) {
-					row.note = mine ? "You have not requested anything yet" : search ? "Nothing found" : "Nothing to show";
+					row.note = !mdb.empty() ? "Nothing in this list could be matched in Seerr" : mine ? "You have not requested anything yet" : search ? "Nothing found" : "Nothing to show";
 				}
 			}
 		}
@@ -681,8 +1011,136 @@ inline void startSearch(const std::string &query)
 	startRow(uid);
 }
 
-// Asks for the card (row uid, id); a series is asked for with all its seasons
-inline void startRequest(int uid, long long id)
+// What this user may choose from when asking: HD or 4K, and the quality profiles behind each
+inline void startChoices()
+{
+	State &s = state();
+	std::string host, cookie;
+	int port;
+	{
+		std::lock_guard<std::mutex> g(s.m);
+		if (s.choices.state == 1) {
+			return;
+		}
+		s.choices = Choices();
+		s.choices.state = 1;
+		host = s.host;
+		port = s.port;
+		cookie = cookieHeader(s);
+	}
+	std::thread([host, port, cookie]() {
+		const auto get = [&](const std::string &path) -> json_object * {
+			Http r;
+			return request(host, port, "GET", "/api/v1" + path, cookie, "", &r) && r.status == 200 ? json_tokener_parse(r.body.c_str()) : nullptr;
+		};
+		const auto yes = [](json_object *o, const char *key) {
+			json_object *v = jget(o, key);
+			return v && json_object_get_boolean(v);
+		};
+		Choices out;
+		out.state = 3;
+		if (json_object *me = get("/auth/me")) {
+			out.state = 2;
+			const long long may = jint(me, "permissions");
+			json_object_put(me);
+			// Seerr's permission bits: 2 administrator, 16 manages requests, 1024 / 2048 / 4096 4K (all, movies, series), 8192 advanced
+			bool on4k[2] = { false, false };
+			if (json_object *set = get("/settings/public")) {
+				on4k[0] = yes(set, "movie4kEnabled");
+				on4k[1] = yes(set, "series4kEnabled");
+				json_object_put(set);
+			}
+			const bool advanced = (may & (2 | 16 | 8192)) != 0;
+			for (int t = 0; t < 2; t++) {
+				out.fourK[t] = on4k[t] && (may & (2 | 1024 | (t == 0 ? 2048 : 4096))) != 0;
+				std::vector<Choice> found[2]; // HD, 4K
+				const std::string app = t == 0 ? "/service/radarr" : "/service/sonarr";
+				json_object *servers = advanced ? get(app) : nullptr;
+				const int n = servers && json_object_is_type(servers, json_type_array) ? static_cast<int>(json_object_array_length(servers)) : 0;
+				int ofKind[2] = { 0, 0 };
+				for (int i = 0; i < n; i++) {
+					ofKind[yes(json_object_array_get_idx(servers, i), "is4k") ? 1 : 0]++;
+				}
+				for (int i = 0; i < n && i < 6; i++) {
+					json_object *server = json_object_array_get_idx(servers, i);
+					const bool four = yes(server, "is4k"), standard = yes(server, "isDefault");
+					if (four && !out.fourK[t]) {
+						continue;
+					}
+					const long long id = jint(server, "id"), active = jint(server, "activeProfileId"), anime = jint(server, "activeAnimeProfileId");
+					json_object *whole = get(app + "/" + std::to_string(id));
+					json_object *profiles = whole ? jget(whole, "profiles") : nullptr;
+					const int count = profiles && json_object_is_type(profiles, json_type_array) ? static_cast<int>(json_object_array_length(profiles)) : 0;
+					std::vector<Choice> mine;
+					std::string animeName;
+					for (int k = 0; k < count; k++) {
+						json_object *one = json_object_array_get_idx(profiles, k);
+						Choice c;
+						c.group = std::string(four ? "4K" : "HD") + (ofKind[four ? 1 : 0] > 1 ? "  \xC2\xB7  " + jstr(server, "name") : std::string());
+						c.label = jstr(one, "name");
+						c.fourK = four;
+						c.plain = false;
+						c.server = id;
+						c.profile = jint(one, "id");
+						if (c.profile == anime && anime != active) {
+							animeName = c.label;
+						}
+						if (c.profile == active) {
+							c.detail = "Usual";
+							c.plain = standard; // Seerr's own rules decide then, as when nothing is chosen
+							mine.insert(mine.begin(), c);
+						} else {
+							mine.push_back(c);
+						}
+					}
+					if (!mine.empty() && mine[0].plain && !animeName.empty()) {
+						mine[0].detail = "Usual (anime: " + animeName + ")";
+					}
+					if (whole) {
+						json_object_put(whole);
+					}
+					std::vector<Choice> &to = found[four ? 1 : 0];
+					to.insert(standard ? to.begin() : to.end(), mine.begin(), mine.end());
+				}
+				if (servers) {
+					json_object_put(servers);
+				}
+				for (int four = 0; four < 2; four++) {
+					bool plain = false;
+					for (const Choice &c : found[four]) {
+						plain = plain || c.plain;
+					}
+					if (!plain && (four == 0 || out.fourK[t])) { // no profiles to be seen: just the two sizes
+						Choice c;
+						c.group = four ? "4K" : "HD";
+						c.label = four ? "4K" : "HD";
+						c.detail = "The usual quality";
+						c.fourK = four == 1;
+						found[four].insert(found[four].begin(), c);
+					}
+					out.list[t].insert(out.list[t].end(), found[four].begin(), found[four].end());
+				}
+			}
+			say("SEERR: ways to ask: %zu for movies, %zu for series, 4K %s / %s%s", out.list[0].size(), out.list[1].size(), out.fourK[0] ? "yes" : "no",
+				out.fourK[1] ? "yes" : "no", advanced ? ", with profiles" : "");
+		}
+		State &st = state();
+		std::lock_guard<std::mutex> g(st.m);
+		st.choices = std::move(out);
+	}).detach();
+}
+
+// Whether there is anything left to ask for: not requested and not in the library (a series that is only partly there counts,
+// and so does a title Seerr has marked as deleted, 7)
+inline bool openStatus(int status, const std::string &type) { return status < 2 || status == 7 || (status == 4 && type == "tv"); }
+inline bool asksHd(const Card &c) { return (c.type == "movie" || c.type == "tv") && openStatus(c.status, c.type); }
+inline bool asks4k(const State &s, const Card &c) // under s.m
+{
+	return (c.type == "movie" || c.type == "tv") && s.choices.fourK[c.type == "tv" ? 1 : 0] && openStatus(c.status4k, c.type);
+}
+
+// Asks for the card (row uid, id), in the way chosen; a series is asked for with all its seasons
+inline void startRequest(int uid, long long id, const Choice &how = Choice())
 {
 	State &s = state();
 	std::string host, cookie, type, title;
@@ -711,13 +1169,20 @@ inline void startRequest(int uid, long long id)
 		s.message.clear();
 	}
 	s.busy++;
-	std::thread([host, port, cookie, type, title, id]() {
+	std::thread([host, port, cookie, type, title, id, how]() {
 		State &st = state();
 		json_object *body = json_object_new_object();
 		json_object_object_add(body, "mediaType", json_object_new_string(type.c_str()));
 		json_object_object_add(body, "mediaId", json_object_new_int64(id));
 		if (type == "tv") {
 			json_object_object_add(body, "seasons", json_object_new_string("all"));
+		}
+		if (how.fourK) {
+			json_object_object_add(body, "is4k", json_object_new_boolean(1));
+		}
+		if (!how.plain) {
+			json_object_object_add(body, "serverId", json_object_new_int64(how.server));
+			json_object_object_add(body, "profileId", json_object_new_int64(how.profile));
 		}
 		const std::string text = json_object_to_json_string(body);
 		json_object_put(body);
@@ -730,13 +1195,13 @@ inline void startRequest(int uid, long long id)
 			st.needLogin = 1;
 			problem = "Sign in to Seerr again";
 		} else if (r.status == 201 || r.status == 200) {
-			note = "Requested " + title;
+			note = "Requested " + title + (!how.plain ? " in " + how.label : how.fourK ? std::string(" in 4K") : std::string());
 			done = true;
 		} else if (r.status == 409) {
-			note = title + " is already requested";
+			note = title + (how.fourK ? " is already requested in 4K" : " is already requested");
 			done = true;
 		} else if (r.status == 403) {
-			problem = "Seerr will not let this user request (limit reached, or no permission)";
+			problem = how.fourK ? "Seerr will not let this user request in 4K (limit reached, or no permission)" : "Seerr will not let this user request (limit reached, or no permission)";
 		} else {
 			problem = statusText(r.status);
 		}
@@ -746,8 +1211,9 @@ inline void startRequest(int uid, long long id)
 				for (Card &c : row.cards) {
 					if (c.id == id && c.type == type) {
 						c.asking = false;
-						if (done && c.status < 2) {
-							c.status = 2;
+						int &now = how.fourK && !c.fourK ? c.status4k : c.status;
+						if (done && !row.mine && openStatus(now, type)) {
+							now = 2;
 						}
 					}
 				}
@@ -755,8 +1221,9 @@ inline void startRequest(int uid, long long id)
 			for (Level &level : st.stack) {
 				for (Row &row : level.rows) {
 					for (Card &c : row.cards) {
-						if (c.id == id && c.type == type && done && c.status < 2) {
-							c.status = 2;
+						int &now = how.fourK && !c.fourK ? c.status4k : c.status;
+						if (c.id == id && c.type == type && done && !row.mine && openStatus(now, type)) {
+							now = 2;
 						}
 					}
 				}
@@ -775,7 +1242,7 @@ inline void startRequest(int uid, long long id)
 }
 
 // Cancels the user's own request(s) for a title: looks up its requests, deletes the ones this user made
-inline void startCancel(long long id, const std::string &type, const std::string &title, bool mine)
+inline void startCancel(long long id, const std::string &type, const std::string &title, bool mine, bool fourK)
 {
 	State &s = state();
 	std::string host, cookie;
@@ -790,7 +1257,7 @@ inline void startCancel(long long id, const std::string &type, const std::string
 		s.message.clear();
 	}
 	s.busy++;
-	std::thread([host, port, cookie, id, type, title, mine, me]() {
+	std::thread([host, port, cookie, id, type, title, mine, me, fourK]() {
 		State &st = state();
 		std::string note, problem;
 		bool done = false;
@@ -823,6 +1290,10 @@ inline void startCancel(long long id, const std::string &type, const std::string
 				json_object *r = json_object_array_get_idx(requests, i);
 				if (jint(r, "status") == 3) {
 					continue; // already declined: nothing to cancel
+				}
+				json_object *is4k = jget(r, "is4k");
+				if ((is4k && json_object_get_boolean(is4k)) != fourK) {
+					continue; // the other copy's
 				}
 				if (manager || (userId > 0 && jint(jget(r, "requestedBy"), "id") == userId)) {
 					mineIds.push_back(jint(r, "id"));
@@ -885,14 +1356,17 @@ inline void startCancel(long long id, const std::string &type, const std::string
 						if (c.id == id && c.type == type) {
 							c.asking = false;
 							if (done && others == 0) {
-								c.status = 1;
-								c.requestState = 0;
+								if (row.mine) {
+									c.requestState = 0;
+								} else {
+									(fourK ? c.status4k : c.status) = 1;
+								}
 							}
 						}
 					}
 					if (done && others == 0 && row.mine) {
 						row.cards.erase(std::remove_if(row.cards.begin(), row.cards.end(),
-							[&](const Card &c) { return c.id == id && c.type == type; }), row.cards.end());
+							[&](const Card &c) { return c.id == id && c.type == type && c.fourK == fourK; }), row.cards.end());
 					}
 				}
 			};
@@ -970,6 +1444,7 @@ inline void creditCards(json_object *list, const char *job, std::vector<Card> *m
 		}
 		if (json_object *info = jget(o, "mediaInfo")) {
 			c.status = std::max(1, static_cast<int>(jint(info, "status")));
+			c.status4k = std::max(1, static_cast<int>(jint(info, "status4k")));
 		}
 		k.votes = jint(o, "voteCount");
 		(type == "movie" ? m : t).push_back(k);
@@ -1286,6 +1761,8 @@ class Screen
 		needSignIn_ = false;
 		autoAsk_ = false;
 		wantTabs_ = false;
+		fromSettings_ = false;
+		pick_ = false;
 		selRow_ = 0;
 		rowScroll_ = 0.0f;
 		char buf[128];
@@ -1297,12 +1774,17 @@ class Screen
 			const int go = ::jf::discoverGo();
 			if (go == 1 || go == 2) {
 				::jf::discoverGo() = 0;
-				forgetSession();
+				// the sign-in in use stays until a new one works: Back keeps it, and returns to Settings
+				fromSettings_ = true;
+				keepServer();
 				std::string known;
 				{
 					std::lock_guard<std::mutex> g(s.m);
 					known = s.host;
+					s.message.clear();
 				}
+				s.loginState = 0;
+				s.needLogin = 0;
 				if (go == 2 && !known.empty()) {
 					connecting_ = true;
 					needSignIn_ = false;
@@ -1406,6 +1888,7 @@ class Screen
 			s.loginState = 0;
 			connecting_ = false;
 			needSignIn_ = false;
+			fromSettings_ = false;
 			startDiscover();
 			fb.play(hui::audio::Cue::open);
 			return;
@@ -1462,6 +1945,10 @@ class Screen
 			}
 			return;
 		}
+		if (pick_ && !connecting_) {
+			pickInput(in, dt, fb);
+			return;
+		}
 		if (!connecting_) {
 			browse(in, dt, fb);
 		}
@@ -1488,7 +1975,7 @@ class Screen
 		const Color white{ 1, 1, 1, 1 };
 		// a floor under the caption, as the wheel has
 		list.gradient_rect(Rect{ 0, 700, 1920, 380 }, 0.0f, Color{ 0.012f, 0.016f, 0.031f, 0.0f }, Color{ 0.012f, 0.016f, 0.031f, 0.82f });
-		if (busy_ || connecting_) {
+		if (busy_ || (connecting_ && !kb_)) {
 			const float a = 0.5f + 0.4f * std::sin(clock_ * 3.0f);
 			hui::ui::text(list, fonts.semibold, "ONE MOMENT ...", 1830.0f, 124.0f, 18, white.with_alpha(a), Align::right, 4.0f);
 		} else if (!message_.empty()) {
@@ -1510,7 +1997,9 @@ class Screen
 			return;
 		}
 		drawRows(list, fonts);
-		if (pad_) {
+		if (pick_) {
+			drawPick(list, fonts);
+		} else if (pad_) {
 			drawLegend(list, fonts);
 		}
 	}
@@ -1522,7 +2011,7 @@ class Screen
 		int control{ 0 }; // 1 shift, 2 symbols, 3 space, 4 delete, 5 done
 		int col{ 0 }, span{ 1 };
 	};
-	enum class Ask { address, password, search };
+	enum class Ask { address, password, search, mdbKey, mdbList };
 
 	static constexpr float kCardW = 180.0f, kCardH = 270.0f, kPitch = 204.0f, kRowH = 330.0f;
 	static constexpr int kMaxTextures = 150;
@@ -1531,9 +2020,11 @@ class Screen
 	DestroyTexture destroy_;
 	bool open_{ false }, busy_{ false }, kb_{ false }, showText_{ true }, connecting_{ false };
 	bool needSignIn_{ false }, autoAsk_{ false }, wantTabs_{ false };
-	long long cancelId_{ 0 }; // Circle was pressed once on this requested title: a second press within a few seconds cancels
-	std::string cancelType_;
-	float cancelClock_{ 0.0f };
+	bool fromSettings_{ false }; // Settings asked for the address or the password: Back returns there
+	std::string keptHost_;       // the server the sign-in in use belongs to, while another is being typed
+	int keptPort_{ 5055 };
+	bool holding_{ false };      // Cross went down on a requested title: held, it offers to cancel; let go, it is a press
+	float heldFor_{ 0.0f };
 	bool fromLibrary_{ false }; // the cast page on show was asked for by a film page: Back leaves the tab
 	bool pad_{ false }; // the page (not the tabs) has the pad: it draws its own button legend
 	Ask ask_{ Ask::search };
@@ -1548,9 +2039,279 @@ class Screen
 	int kbPage_{ 0 }, kbRow_{ 1 }, kbCol_{ 0 };
 	std::vector<std::vector<Cell>> rows_;
 
+	void keepServer()
+	{
+		State &s = state();
+		std::lock_guard<std::mutex> g(s.m);
+		keptHost_ = s.host;
+		keptPort_ = s.port;
+	}
+
+	// ---- how to ask for a title ----
+	enum class Panel { request, cancel, disconnect };
+	Panel panel_{ Panel::request };
+	bool pick_{ false };
+	int pickSel_{ 0 }, pickUid_{ 0 };
+	long long pickId_{ 0 };
+	std::string pickType_, pickTitle_, pickHave_;
+	std::vector<Choice> pickList_;
+	bool pickReady_{ false }, pickMine_{ false };
+	mutable float pickScroll_{ 0.0f };
+	float pickIn_{ 0.0f };
+
+	template <class Feedback>
+	void openPick(int uid, long long id, const std::string &type, const std::string &title, Feedback &fb)
+	{
+		pick_ = true;
+		panel_ = Panel::request;
+		pickReady_ = false;
+		pickSel_ = 0;
+		pickScroll_ = pickIn_ = 0.0f;
+		pickUid_ = uid;
+		pickId_ = id;
+		pickType_ = type;
+		pickTitle_ = title;
+		pickHave_.clear();
+		pickList_.clear();
+		fillPick(fb);
+	}
+
+	// The other two questions the panel asks. "Keep" is where the cursor starts: a slip does no harm
+	void openChoice(Panel what)
+	{
+		State &s = state();
+		std::lock_guard<std::mutex> g(s.m);
+		if (selRow_ >= static_cast<int>(s.rows.size())) {
+			return;
+		}
+		const Row &row = s.rows[static_cast<size_t>(selRow_)];
+		const size_t col = static_cast<size_t>(selCol_[static_cast<size_t>(selRow_)]);
+		const Card *c = col < row.cards.size() ? &row.cards[col] : nullptr;
+		pickUid_ = row.uid;
+		pickId_ = c ? c->id : 0;
+		pickType_ = c ? c->type : std::string();
+		pickTitle_ = what == Panel::disconnect ? std::string() : c ? c->title : std::string();
+		pickHave_.clear();
+		pickList_.clear();
+		const auto add = [this](const char *label, const char *detail, int act, bool fourK) {
+			Choice o;
+			o.label = label;
+			o.detail = detail;
+			o.act = act;
+			o.fourK = fourK;
+			pickList_.push_back(o);
+		};
+		if (what == Panel::disconnect) {
+			add("Stay signed in", "", 3, false);
+			add("Disconnect", "Forgets the sign-in", 2, false);
+		} else if (c) {
+			const bool hd = row.mine ? !c->fourK : c->status == 2 || c->status == 3;
+			const bool four = row.mine ? c->fourK : c->status4k == 2 || c->status4k == 3;
+			pickMine_ = row.mine;
+			add(hd && four ? "Keep them" : "Keep the request", "", 3, false);
+			if (hd) {
+				add("Cancel the HD request", "", 1, false);
+			}
+			if (four) {
+				add("Cancel the 4K request", "", 1, true);
+			}
+		}
+		panel_ = what;
+		pickSel_ = 0;
+		pickScroll_ = pickIn_ = 0.0f;
+		pickReady_ = pick_ = !pickList_.empty();
+	}
+
+	// The list is there once Seerr has said what this user may choose. Where that is one plain way, it is asked for at once
+	template <class Feedback>
+	void fillPick(Feedback &fb)
+	{
+		State &s = state();
+		bool one = false;
+		{
+			std::lock_guard<std::mutex> g(s.m);
+			if (s.choices.state < 2) {
+				return;
+			}
+			const Card *card = nullptr;
+			for (const Row &row : s.rows) {
+				for (const Card &c : row.cards) {
+					if (row.uid == pickUid_ && c.id == pickId_ && c.type == pickType_) {
+						card = &c;
+					}
+				}
+			}
+			if (!card) {
+				pick_ = false;
+				return;
+			}
+			const bool hd = asksHd(*card), four = asks4k(s, *card);
+			std::vector<Choice> all = s.choices.list[pickType_ == "tv" ? 1 : 0];
+			if (all.empty()) {
+				all.push_back(Choice());
+			}
+			// The usual HD and 4K come first, so the common choices are a press or two away; the other profiles follow
+			for (const Choice &c : all) {
+				if (c.plain && (c.fourK ? four : hd)) {
+					Choice usual = c;
+					if (c.label != "HD" && c.label != "4K" && !c.label.empty()) {
+						usual.detail = c.label + (c.detail.size() > 6 ? c.detail.substr(5) : std::string());
+					}
+					usual.label = c.fourK ? "4K" : "HD";
+					usual.group = "USUAL QUALITY";
+					pickList_.push_back(usual);
+				}
+			}
+			for (const Choice &c : all) {
+				if (!c.plain && (c.fourK ? four : hd)) {
+					pickList_.push_back(c);
+					pickList_.back().group = "OTHER " + c.group + " PROFILES";
+				}
+			}
+			const auto word = [](int status) { return status >= 5 ? "in your library" : status == 4 ? "partly in your library" : "requested"; };
+			if (!hd) {
+				pickHave_ = std::string("HD is already ") + word(card->status);
+			} else if (s.choices.fourK[pickType_ == "tv" ? 1 : 0] && !four) {
+				pickHave_ = std::string("4K is already ") + word(card->status4k);
+			}
+			one = pickList_.size() == 1 && pickList_[0].plain && !pickList_[0].fourK && pickHave_.empty();
+		}
+		pickReady_ = true;
+		if (pickList_.empty()) {
+			pick_ = false;
+			mdbNotice(pickHave_.empty() ? "Nothing left to request" : pickHave_);
+		} else if (one) {
+			pick_ = false;
+			fb.play(hui::audio::Cue::open);
+			startRequest(pickUid_, pickId_, pickList_[0]);
+		}
+	}
+
+	template <class Feedback>
+	void pickInput(const hui::InputFrame &in, float dt, Feedback &fb)
+	{
+		pickIn_ = jfstyle::ease(pickIn_, 1.0f, 14.0f, dt);
+		if (in.is_pressed(hui::Action::back)) {
+			fb.play(hui::audio::Cue::back);
+			pick_ = false;
+			return;
+		}
+		if (!pickReady_) {
+			fillPick(fb);
+			return;
+		}
+		const int count = static_cast<int>(pickList_.size());
+		const int turn = in.nav == hui::Direction::down ? 1 : in.nav == hui::Direction::up ? -1 : 0;
+		if (turn != 0) {
+			pickSel_ = (pickSel_ + turn + count) % count;
+			fb.play(hui::audio::Cue::focus);
+		}
+		if (in.is_pressed(hui::Action::confirm)) {
+			pick_ = false;
+			const Choice how = pickList_[static_cast<size_t>(pickSel_)];
+			fb.play(how.act == 3 ? hui::audio::Cue::back : hui::audio::Cue::open);
+			if (how.act == 0) {
+				startRequest(pickUid_, pickId_, how);
+			} else if (how.act == 1) {
+				{
+					State &s = state();
+					std::lock_guard<std::mutex> g(s.m);
+					for (Row &row : s.rows) {
+						for (Card &c : row.cards) {
+							c.asking = c.asking || (c.id == pickId_ && c.type == pickType_);
+						}
+					}
+				}
+				startCancel(pickId_, pickType_, pickTitle_, pickMine_, how.fourK);
+			} else if (how.act == 2) {
+				leaveAll();
+				forgetSession();
+				beginConnect();
+			}
+		}
+	}
+
+	void drawPick(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts) const
+	{
+		using hui::gfx::Align;
+		using hui::gfx::Color;
+		using hui::gfx::Rect;
+		const Color white{ 1, 1, 1, 1 };
+		list.push_opacity(pickIn_);
+		list.rounded_rect(Rect{ 0, 0, 1920, 1080 }, 0.0f, Color{ 0.01f, 0.012f, 0.025f, 0.78f });
+		const Rect panel{ 360.0f, 170.0f + 24.0f * (1.0f - pickIn_), 1200.0f, 740.0f };
+		list.shadow(Rect{ panel.x, panel.y + 20.0f, panel.w, panel.h }, 40.0f, 60.0f, Color{ 0, 0, 0, 0.6f });
+		list.rounded_rect(panel, 40.0f, Color{ 0.05f, 0.055f, 0.105f, 0.98f });
+		list.bordered_rect(panel, 40.0f, Color{ 0, 0, 0, 0 }, 1.5f, white.with_alpha(0.14f));
+		const Rect poster{ panel.x + 50.0f, panel.y + 56.0f, 300.0f, 450.0f };
+		std::uint32_t tex = 0;
+		{
+			State &s = state();
+			std::lock_guard<std::mutex> g(s.m);
+			for (const Row &row : s.rows) {
+				for (const Card &c : row.cards) {
+					if (row.uid == pickUid_ && c.id == pickId_ && c.type == pickType_) {
+						tex = c.tex;
+					}
+				}
+			}
+		}
+		if (tex) {
+			list.image(tex, poster, hui::gfx::kFullUv, white, 24.0f);
+		} else {
+			list.rounded_rect(poster, 24.0f, white.with_alpha(0.07f));
+		}
+		list.bordered_rect(poster, 24.0f, Color{ 0, 0, 0, 0 }, 1.5f, white.with_alpha(0.2f));
+		float y = jfstyle::paragraph(list, fonts.semibold, clipText(pickTitle_, 60), poster.x + 4.0f, poster.y + poster.h + 44.0f, 28, 296.0f, 36.0f, white);
+		if (!pickHave_.empty()) {
+			jfstyle::paragraph(list, fonts.regular, pickHave_, poster.x + 4.0f, y + 4.0f, 22, 296.0f, 30.0f, jfstyle::green);
+		}
+		const float x = panel.x + 410.0f, w = panel.w - 460.0f;
+		hui::ui::text(list, fonts.display, panel_ == Panel::request ? "Request in" : panel_ == Panel::cancel ? "Cancel the request?" : "Disconnect Seerr?", x, panel.y + 104.0f, 50, white);
+		if (!pickReady_) {
+			hui::ui::text(list, fonts.regular, "Asking Seerr what you can choose ...", x + 2.0f, panel.y + 190.0f, 26, white.with_alpha(0.6f));
+			list.pop_opacity();
+			return;
+		}
+		constexpr float rowH = 74.0f, pitch = 84.0f, head = 46.0f;
+		const float top = panel.y + 140.0f, room = panel.h - 200.0f;
+		std::vector<float> at(pickList_.size());
+		float h = 0.0f;
+		for (size_t i = 0; i < pickList_.size(); i++) {
+			if (i == 0 || pickList_[i].group != pickList_[i - 1].group) {
+				h += head;
+			}
+			at[i] = h;
+			h += pitch;
+		}
+		const float want = h <= room ? 0.0f : std::max(0.0f, std::min(h - room, at[static_cast<size_t>(pickSel_)] + rowH * 0.5f - room * 0.5f));
+		pickScroll_ += (want - pickScroll_) * 0.2f;
+		list.push_clip(Rect{ x - 30.0f, top - 6.0f, w + 60.0f, room + 12.0f });
+		for (size_t i = 0; i < pickList_.size(); i++) {
+			const Choice &c = pickList_[i];
+			const Rect box{ x, top + at[i] - pickScroll_, w, rowH };
+			if (i == 0 || c.group != pickList_[i - 1].group) {
+				hui::ui::text(list, fonts.semibold, c.group.c_str(), x + 4.0f, box.y - 14.0f, 19, white.with_alpha(0.5f), Align::left, 2.0f);
+			}
+			const bool on = static_cast<int>(i) == pickSel_;
+			jfstyle::card(list, box, 24.0f, on);
+			const Color text = on ? jfstyle::ink : white;
+			const float dw = c.detail.empty() ? 0.0f : fonts.regular.measure(c.detail.c_str(), 22) + 30.0f;
+			const std::string label(fonts.semibold.font->fit(c.label.c_str(), 29, w - 60.0f - dw));
+			hui::ui::text(list, fonts.semibold, label.c_str(), box.x + 30.0f, box.cy() + 10.0f, 29, text);
+			hui::ui::text(list, fonts.regular, c.detail.c_str(), box.x + w - 30.0f, box.cy() + 8.0f, 22, text.with_alpha(0.6f), Align::right);
+		}
+		list.pop_clip();
+		hui::ui::text(list, fonts.regular, ::jfremote::words(panel_ == Panel::request ? "Cross  request      Circle  close" : "Cross  choose      Circle  close"), panel.x + panel.w - 50.0f,
+			panel.y + panel.h + 46.0f, 23, white.with_alpha(0.55f), Align::right);
+		list.pop_opacity();
+	}
+
 	void startDiscover()
 	{
 		rowsReset();
+		pick_ = false;
+		startChoices();
 		selRow_ = 0;
 		selCol_.assign(8, 0);
 		colScroll_.assign(8, 0.0f);
@@ -1879,6 +2640,61 @@ class Screen
 		return best;
 	}
 
+	void mdbNotice(const std::string &text)
+	{
+		State &s = state();
+		std::lock_guard<std::mutex> g(s.m);
+		s.notice = text;
+		s.noticeSerial++;
+	}
+
+	void mdbFinishList()
+	{
+		State &s = state();
+		std::string entry = text_;
+		text_.clear();
+		if (entry == "key") {
+			openKeyboard(Ask::mdbKey, "");
+			return;
+		}
+		if (entry.empty()) {
+			writeText("/data/jf-mdblist-lists", "");
+			leaveAll();
+			startDiscover();
+			mdbNotice("MDBList lists removed");
+			return;
+		}
+		std::string path, name;
+		if (!mdbParse(entry, &path, &name)) {
+			mdbNotice("That is not an MDBList list address");
+			return;
+		}
+		std::vector<std::string> have = mdbLists();
+		if (have.size() >= 8) {
+			mdbNotice("Eight lists at most. Leave the entry empty to clear them");
+			return;
+		}
+		have.push_back(entry);
+		std::string all;
+		for (const std::string &l : have) {
+			all += l + "\n";
+		}
+		writeText("/data/jf-mdblist-lists", all);
+		int uid = 0;
+		{
+			std::lock_guard<std::mutex> g(s.m);
+			Row r;
+			r.uid = s.nextUid++;
+			r.name = name;
+			r.path = path;
+			r.mdb = path;
+			uid = r.uid;
+			s.rows.push_back(r);
+		}
+		(void)uid;
+		mdbNotice("Added " + name + " at the bottom of Discover");
+	}
+
 	template <class Feedback>
 	void finishKeyboard(Feedback &fb)
 	{
@@ -1905,6 +2721,14 @@ class Screen
 			}
 			startLogin(host, port, user_, text_);
 			text_.clear();
+		} else if (ask_ == Ask::mdbKey) {
+			if (!text_.empty()) {
+				writeText("/data/jf-mdblist-key", text_);
+				mdbNotice(::jfremote::words("MDBList key saved. Press R3 to add a list"));
+			}
+			text_.clear();
+		} else if (ask_ == Ask::mdbList) {
+			mdbFinishList();
 		} else if (!text_.empty()) {
 			startSearch(text_);
 			selRow_ = 0;
@@ -1920,7 +2744,21 @@ class Screen
 			fb.play(hui::audio::Cue::back);
 			kb_ = false;
 			text_.clear();
-			if (connecting_ || !haveSession()) {
+			if (connecting_ && haveSession()) { // signed in already, and still: nothing changes
+				State &s = state();
+				{
+					std::lock_guard<std::mutex> g(s.m);
+					s.host = keptHost_;
+					s.port = keptPort_;
+					s.message.clear();
+				}
+				connecting_ = needSignIn_ = false;
+				startDiscover();
+				::jf::discoverSettings() = fromSettings_;
+				fromSettings_ = false;
+			} else if (connecting_ || !haveSession()) {
+				::jf::discoverSettings() = fromSettings_;
+				fromSettings_ = false;
 				connecting_ = false;
 				needSignIn_ = true; // no Seerr connection yet: back to the sign-in page
 				autoAsk_ = false;
@@ -2002,53 +2840,6 @@ class Screen
 	void browse(const hui::InputFrame &in, float dt, Feedback &fb)
 	{
 		State &s = state();
-		if (cancelClock_ > 0.0f) {
-			cancelClock_ = std::max(0.0f, cancelClock_ - dt);
-			if (cancelClock_ <= 0.0f || in.nav != hui::Direction::none || in.is_pressed(hui::Action::confirm) ||
-				in.is_pressed(hui::Action::menu)) {
-				cancelClock_ = 0.0f; // the moment passed, or the cursor moved on: nothing is cancelled
-				std::lock_guard<std::mutex> g(s.m);
-				s.message.clear();
-			}
-		}
-		if (in.is_pressed(hui::Action::back) && cancellableSelection()) {
-			// CIRCLE on a title that was requested: cancel the request (asked twice, so a slip does no harm)
-			long long id = 0;
-			std::string type, title;
-			bool mine = false;
-			{
-				std::lock_guard<std::mutex> g(s.m);
-				const Row &row = s.rows[static_cast<size_t>(selRow_)];
-				const Card &c = row.cards[static_cast<size_t>(selCol_[static_cast<size_t>(selRow_)])];
-				id = c.id;
-				type = c.type;
-				title = c.title;
-				mine = row.mine;
-			}
-			if (cancelClock_ > 0.0f && cancelId_ == id && cancelType_ == type) {
-				cancelClock_ = 0.0f;
-				fb.play(hui::audio::Cue::open);
-				{
-					std::lock_guard<std::mutex> g(s.m);
-					for (Row &row : s.rows) {
-						for (Card &c : row.cards) {
-							if (c.id == id && c.type == type) {
-								c.asking = true;
-							}
-						}
-					}
-				}
-				startCancel(id, type, title, mine);
-			} else {
-				cancelId_ = id;
-				cancelType_ = type;
-				cancelClock_ = 5.0f;
-				fb.play(hui::audio::Cue::focus);
-				std::lock_guard<std::mutex> g(s.m);
-				s.message = "Cancel the request for " + clipText(title, 40) + "?  Press Circle again";
-			}
-			return;
-		}
 		if (in.is_pressed(hui::Action::back)) {
 			fb.play(hui::audio::Cue::back);
 			bool atBase = false;
@@ -2151,7 +2942,7 @@ class Screen
 				want_[0] = c.ar;
 				want_[1] = c.ag;
 				want_[2] = c.ab;
-				canAsk = c.status < 2 && !c.asking && !s.rows[static_cast<size_t>(selRow_)].mine && c.type != "person";
+				canAsk = (asksHd(c) || asks4k(s, c)) && !c.asking && !s.rows[static_cast<size_t>(selRow_)].mine;
 				selType = c.type;
 				selTitle = c.title;
 			}
@@ -2184,6 +2975,12 @@ class Screen
 				}
 			}
 		}
+		if (in.is_pressed(hui::Action::r3)) {
+			fb.play(hui::audio::Cue::open);
+			leaveAll();
+			openKeyboard(readText("/data/jf-mdblist-key").empty() ? Ask::mdbKey : Ask::mdbList, "");
+			return;
+		}
 		if (in.is_pressed(hui::Action::west)) {
 			fb.play(hui::audio::Cue::open);
 			leaveAll(); // a search is a row of Discover
@@ -2191,15 +2988,8 @@ class Screen
 			return;
 		}
 		if (in.is_pressed(hui::Action::north)) {
-			// disconnect: forget the cookie and ask again
-			leaveAll();
-			writeText("/data/jf-seerr-cookie", "");
-			{
-				std::lock_guard<std::mutex> g(s.m);
-				s.cookie.clear();
-			}
-			fb.play(hui::audio::Cue::back);
-			beginConnect();
+			fb.play(hui::audio::Cue::open);
+			openChoice(Panel::disconnect);
 			return;
 		}
 		if (in.is_pressed(hui::Action::menu) && cards > 0 && (selType == "movie" || selType == "tv")) {
@@ -2212,12 +3002,43 @@ class Screen
 			openPerson(selId, selTitle); // an actor: their films and series
 			return;
 		}
-		if (in.is_pressed(hui::Action::confirm) && cards > 0) {
-			if (canAsk) {
+		// A requested title: Cross held (or its line in the remote's menu) offers to cancel. So a press waits to be let go
+		const bool requested = cancellableSelection();
+		bool press = in.is_pressed(hui::Action::confirm);
+		if (requested && in.is_pressed(hui::Action::l3)) {
+			fb.play(hui::audio::Cue::open);
+			openChoice(Panel::cancel);
+			return;
+		}
+		if (requested && press && in.is_held(hui::Action::confirm)) {
+			holding_ = true;
+			heldFor_ = 0.0f;
+			press = false;
+		} else if (holding_) {
+			heldFor_ += dt;
+			if (!requested || in.nav != hui::Direction::none) {
+				holding_ = false;
+			} else if (!in.is_held(hui::Action::confirm)) {
+				holding_ = false;
+				press = true;
+			} else if (heldFor_ >= ::jfremote::kHold) {
+				holding_ = false;
 				fb.play(hui::audio::Cue::open);
-				startRequest(uid, selId);
+				openChoice(Panel::cancel);
+				return;
+			}
+		}
+		if (press && cards > 0) {
+			if (canAsk) {
+				openPick(uid, selId, selType, selTitle, fb);
+				if (pick_) {
+					fb.play(hui::audio::Cue::open);
+				}
 			} else {
 				fb.play(hui::audio::Cue::error);
+				if (requested) {
+					mdbNotice(::jfremote::words("Hold Cross to cancel the request"));
+				}
 			}
 		}
 	}
@@ -2241,6 +3062,9 @@ class Screen
 		}
 		if (c.status == 2) {
 			return c.requestState == 1 ? "Awaiting approval" : "Requested";
+		}
+		if (c.status4k >= 2 && c.status4k <= 5) { // only the 4K copy
+			return c.status4k == 5 ? "In your library in 4K" : c.status4k == 2 ? "Requested in 4K" : "4K processing";
 		}
 		return nullptr;
 	}
@@ -2272,7 +3096,7 @@ class Screen
 			}
 			hui::ui::text(list, fonts.semibold, label.c_str(), 90.0f, top + 26.0f, 18, white.with_alpha(0.6f * dim), Align::left, 4.0f);
 			if (row.cards.empty()) {
-				const char *line = row.loading ? "Loading ..." : row.failed ? "Could not load this row" : row.page == 0 ? "" : row.note.c_str();
+				const char *line = row.loading ? "Loading ..." : row.failed ? (row.note.empty() ? "Could not load this row" : row.note.c_str()) : row.page == 0 ? "" : row.note.c_str();
 				hui::ui::text(list, fonts.regular, line, 90.0f, top + 170.0f, 26, white.with_alpha(0.5f * dim));
 				continue;
 			}
@@ -2317,7 +3141,7 @@ class Screen
 					const bool lib = c.status >= 5;
 					const bool declined = c.requestState == 3;
 					const int size = 15;
-					std::string w = word;
+					std::string w = std::string(c.fourK ? "4K  " : "") + word;
 					for (char &ch : w) {
 						ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
 					}
@@ -2351,11 +3175,15 @@ class Screen
 					facts += "  \xC2\xB7  Select to see their TV/Film credits";
 				} else {
 					if (const char *word = statusWord(c)) {
-						facts += std::string("  \xC2\xB7  ") + word;
-					} else if (!row.mine) {
-						facts += "  \xC2\xB7  Press Cross to request";
+						facts += std::string("  \xC2\xB7  ") + (c.fourK ? "4K: " : "") + word;
+						if (c.status >= 2 && c.status4k >= 2 && c.status4k <= 5 && !row.mine) {
+							facts += c.status4k == 5 ? ", in 4K too" : ", requested in 4K";
+						}
 					}
-					facts += "  \xC2\xB7  Options: cast";
+					if (!row.mine && !c.asking && (asksHd(c) || asks4k(s, c))) {
+						facts += ::jfremote::words(asksHd(c) ? "  \xC2\xB7  Press Cross to request" : "  \xC2\xB7  Press Cross to request in 4K");
+					}
+					facts += ::jfremote::words("  \xC2\xB7  Options: cast");
 				}
 				if (role.empty()) {
 					hui::ui::text(list, fonts.regular, facts.c_str(), 960.0f, 884.0f, 26, white.with_alpha(0.74f), Align::center);
@@ -2403,7 +3231,7 @@ class Screen
 		if ((c.type != "movie" && c.type != "tv") || c.asking) {
 			return false;
 		}
-		return row.mine ? (c.requestState == 1 || c.requestState == 2) && c.status < 5 : (c.status == 2 || c.status == 3);
+		return row.mine ? (c.requestState == 1 || c.requestState == 2) && c.status < 5 : (c.status == 2 || c.status == 3 || c.status4k == 2 || c.status4k == 3);
 	}
 
 	// The button legend along the bottom: it follows what is under the cursor (an actor is Selected, a title is Requested)
@@ -2421,11 +3249,11 @@ class Screen
 				if (col >= 0 && col < static_cast<int>(row.cards.size())) {
 					const Card &c = row.cards[static_cast<size_t>(col)];
 					type = c.type;
-					canRequest = !row.mine && !statusWord(c);
+					canRequest = !row.mine && !c.asking && (asksHd(c) || asks4k(s, c));
 				}
 			}
 		}
-		hui::ui::Hint hints[6];
+		hui::ui::Hint hints[8];
 		int n = 0;
 		hints[n++] = { hui::ui::Button::dpad, "Choose" };
 		if (type == "person") {
@@ -2433,15 +3261,23 @@ class Screen
 		} else if (canRequest) {
 			hints[n++] = { hui::ui::Button::cross, "Request" };
 		}
+		if (cancellableSelection()) {
+			if (::jfremote::active()) {
+				::jfremote::offer("Cancel request", hui::Action::l3);
+			} else {
+				hints[n++] = { hui::ui::Button::cross, "Hold: cancel request" };
+			}
+		}
 		if (type == "movie" || type == "tv") {
 			hints[n++] = { hui::ui::Button::options, "Cast" };
 		}
 		if (!inPage) {
 			hints[n++] = { hui::ui::Button::square, "Search" };
+			hints[n++] = { hui::ui::Button::right_stick, "MDBList" };
 			hints[n++] = { hui::ui::Button::triangle, "Disconnect" };
 		}
-		hints[n++] = { hui::ui::Button::circle, cancellableSelection() ? "Cancel request" : inPage ? "Back" : "Tabs" };
-		hui::ui::draw_hints(list, fonts, hui::ui::GlyphStyle::dark(), hints, n, 1824, true);
+		hints[n++] = { hui::ui::Button::circle, inPage ? "Back" : "Tabs" };
+		::jfremote::drawHints(list, fonts, hui::ui::GlyphStyle::dark(), hints, n, 1824, true);
 	}
 
 	void drawKeyboard(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts) const
@@ -2450,7 +3286,9 @@ class Screen
 		using hui::gfx::Color;
 		using hui::gfx::Rect;
 		const std::string label = ask_ == Ask::address ? "Address, like 192.168.1.10:5055 or https://seerr.mydomain.com"
-			: ask_ == Ask::password ? "Password for " + user_ + " (your Jellyfin password)" : "Search for a title";
+			: ask_ == Ask::password ? "Password for " + user_ + " (your Jellyfin password)" : ask_ == Ask::mdbKey ? "MDBList API key (mdblist.com, Preferences, API Access)"
+			: ask_ == Ask::mdbList ? "MDBList list address, like mdblist.com/lists/user/name. Empty removes all lists, key changes the key"
+			: "Search for a title";
 		hui::ui::text(list, fonts.regular, label.c_str(), 960.0f, 300.0f, 28, Color{ 1, 1, 1, 0.75f }, Align::center);
 		const Rect field{ 440.0f, 350.0f, 1040.0f, 84.0f };
 		list.bordered_rect(field, 18.0f, Color{ 1, 1, 1, 0.07f }, 1.5f, Color{ 1, 1, 1, 0.3f });
@@ -2472,18 +3310,18 @@ class Screen
 			for (const Cell &c : rows_[static_cast<size_t>(r)]) {
 				const Rect box{ x0 + c.col * (kw + gap), y0 + r * (kh + gap), c.span * kw + (c.span - 1) * gap, kh };
 				const bool on = r == kbRow_ && &c == &rows_[static_cast<size_t>(r)][static_cast<size_t>(keyAt(kbRow_, kbCol_))];
-				const bool lit = c.control == 5;
-				list.bordered_rect(box, 16.0f,
-					on ? Color{ 0.30f, 0.34f, 0.62f, 0.98f } : lit ? Color{ 0.67f, 0.36f, 0.76f, 0.55f } : Color{ 1, 1, 1, 0.09f },
-					on ? 2.5f : 1.0f, Color{ 1, 1, 1, on ? 0.9f : 0.14f });
-				hui::ui::text(list, fonts.semibold, c.label.c_str(), box.cx(), box.y + 56.0f, c.control ? 28 : 36,
-					Color{ 1, 1, 1, on ? 1.0f : 0.85f }, Align::center);
+				jfstyle::card(list, box, 20.0f, on, c.control ? 1.0f : 1.6f);
+				if (c.control == 5 && !on) {
+					list.rounded_rect(box, 20.0f, jfstyle::purple.with_alpha(0.6f));
+				}
+				hui::ui::text(list, fonts.semibold, c.label.c_str(), box.cx(), box.y + (c.control ? 52.0f : 55.0f), c.control ? 27 : 36,
+					on ? jfstyle::ink : Color{ 1, 1, 1, 0.88f }, Align::center);
 			}
 		}
 		const hui::ui::Hint hints[] = { { hui::ui::Button::cross, "Type" }, { hui::ui::Button::square, "Delete" },
 			{ hui::ui::Button::triangle, "Space" }, { hui::ui::Button::l1, "Symbols" }, { hui::ui::Button::r1, "Capitals" },
 			{ hui::ui::Button::circle, "Back" } };
-		hui::ui::draw_hints(list, fonts, hui::ui::GlyphStyle::dark(), hints, 6, 1824, true);
+		::jfremote::drawHints(list, fonts, hui::ui::GlyphStyle::dark(), hints, 6, 1824, true);
 	}
 };
 

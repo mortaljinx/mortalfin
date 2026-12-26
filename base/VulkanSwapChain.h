@@ -19,7 +19,7 @@
 #include <vulkan/vulkan.h>
 #include "VulkanTools.h"
 
-#ifdef __ANDROID__
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 #include "VulkanAndroid.h"
 #endif
 

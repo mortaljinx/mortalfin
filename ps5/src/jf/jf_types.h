@@ -45,7 +45,8 @@ typedef struct {
     char video_codec[64];
     char audio_codec[64];
     char direct_stream_url[2048];
-    char transcoding_url[2048];
+    char transcoding_url[8192];
+    int converted; /* the server converts it: what the reports say */
     int direct_play;
     int direct_stream;
     int transcoding;

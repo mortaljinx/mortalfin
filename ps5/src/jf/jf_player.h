@@ -55,11 +55,14 @@ struct Info
 	std::string audioProfile; // DTS-HD Master Audio, DTS:X ...
 	int peakNits = 0;         // the brightest level of an HDR picture
 	bool toneMapped = false;  // an HDR picture is squeezed into SDR
+	bool dolbyOutput = false; // the picture goes to the display as Dolby Vision
 	bool hdrOutput = false;   // an HDR10 picture goes to the display as it is (PQ, BT.2020)
 	int outChannels = 0;      // channels of the sound that reaches the console: 2, or 6 / 7 / 8 with surround on
 	long long dropped = 0;    // pictures skipped because the decoder fell behind
 	long long bitrate = 0; // of the whole file, bits a second
 	std::string bitstream;    // "Dolby Digital Plus" and the like when the sound goes to the soundbar as it is, else empty
+	bool converted = false;     // the server converts the film (transcodes it) while it plays
+	std::string convertedBy;    // with what: "Quick Sync", "processor" ...; "" while it has not said
 	std::string audioText() const;
 };
 
@@ -71,6 +74,7 @@ struct Frame
 	int height{ 0 };
 	std::uint64_t serial{ 0 };
 	bool hdr{ false };
+	bool layer{ false }; // no pixels: the decoder shows it itself, behind the program's drawing
 };
 
 class Player
@@ -86,6 +90,8 @@ public:
 	void open(int gateIndex, double resumeSeconds, int audioStream = -1, int subtitleStream = -1);
 	// Stops, tells the server where it stopped, and waits for the threads. Safe to call when idle.
 	void close();
+	// Stops first, then explicitly marks the item watched on the server.
+	bool closeAndMarkWatched();
 
 	State state() const;
 	std::string error() const;

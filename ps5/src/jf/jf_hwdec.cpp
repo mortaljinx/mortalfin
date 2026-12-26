@@ -144,7 +144,7 @@ struct Nal
 	int n;
 };
 
-struct Picture
+struct Decoded
 {
 	const uint8_t *data;
 	int codedH;
@@ -183,7 +183,7 @@ struct Decoder::Impl
 	unsigned decodes{ 0 }, outputs{ 0 };
 	bool firstLogged{ false };
 	std::vector<int64_t> ptsPool;
-	std::deque<Picture> pictures;
+	std::deque<Decoded> pictures;
 	// where the colour plane starts and how the 10-bit samples sit, found from the first pictures
 	bool lowAligned{ false }; // ten bits in the bottom of each 16-bit sample, not the top
 	bool uvLocked{ false };
@@ -360,7 +360,7 @@ struct Decoder::Impl
 		if (!out.buffer) {
 			return;
 		}
-		Picture p;
+		Decoded p;
 		p.data = static_cast<const uint8_t *>(out.buffer);
 		p.width = static_cast<int>(out.width);
 		p.height = static_cast<int>(out.height);
@@ -409,7 +409,7 @@ struct Decoder::Impl
 	}
 
 	// Does the plane that starts at luma row `c` look like colour (values near the middle)?
-	bool chromaLike(const Picture &p, int c, int w, int h) const
+	bool chromaLike(const Decoded &p, int c, int w, int h) const
 	{
 		const int rows = (h + 1) / 2;
 		int far = 0, n = 0;
@@ -438,7 +438,7 @@ struct Decoder::Impl
 
 	// The row the colour plane starts at. The decoder's own height is not always it (a 1608-line film), so the
 	// first pictures decide: the smallest candidate whose plane looks like colour, three pictures running.
-	int chooseChroma(const Picture &p, int w, int h)
+	int chooseChroma(const Decoded &p, int w, int h)
 	{
 		if (uvLocked) {
 			return uvRow;
@@ -612,6 +612,13 @@ bool Decoder::active() const
 	return impl_->up && !impl_->failed;
 }
 
+bool Decoder::takes(const char *codec, int width, int height, int bits)
+{
+	return (std::strcmp(codec, "hevc") == 0 || (std::strcmp(codec, "h264") == 0 && bits <= 8)) && width <= 3840 && height <= 2176;
+}
+
+bool Decoder::takesDolby() { return false; }
+
 bool Decoder::open(const AVCodecContext *ctx)
 {
 	Impl &d = *impl_;
@@ -750,7 +757,7 @@ bool Decoder::receive(AVFrame *fr)
 	if (d.pictures.empty()) {
 		return false;
 	}
-	const Picture p = d.pictures.front();
+	const Decoded p = d.pictures.front();
 	d.pictures.pop_front();
 	d.outputs++;
 	av_frame_unref(fr);
@@ -837,4 +844,19 @@ void Decoder::close()
 	}
 	d.teardown();
 }
+bool Decoder::takeRestart() { return false; }
+std::shared_ptr<Picture> Decoder::pictureOf(const AVFrame *) { return nullptr; }
+bool Decoder::dolbyVision() const { return false; }
+double Decoder::matchRefresh(double) { return 0.0; }
+double Decoder::refreshRate() { return 0.0; }
+struct Beat::Impl
+{
+};
+Beat::Beat() : impl_(nullptr) {}
+Beat::~Beat() {}
+void Beat::wait(int) {}
+double Beat::last() const { return 0.0; }
+double Beat::period() const { return 0.0; }
+bool Decoder::displayTakesHdr() { return false; }
+
 } // namespace jfhw

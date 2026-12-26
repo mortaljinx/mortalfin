@@ -21,6 +21,8 @@ set(PS5_VULKAN_DIR "${ROOT}/../PS5_Vulkan" CACHE PATH "the PS5_Vulkan checkout (
 # PS5_PAYLOAD_SDK: the SDK the toolchain file came from (tools/setup-sdk.sh's pin)
 # The host reference build: the same code on the PC's Vulkan driver, with a
 # headless surface, reading and writing in PS5_HOST_APP_ROOT (tools/host-reference.sh)
+# FFmpeg's and json-c's headers: the console archive's own, or those of the libraries another platform links
+set(JF_DEPS_INCLUDE src/jf/include CACHE PATH "FFmpeg and json-c headers")
 option(PS5_HOST_REFERENCE "build for the PC, as a reference for the console's pictures" OFF)
 set(PS5_HOST_APP_ROOT "${CMAKE_BINARY_DIR}/app" CACHE PATH "the host reference build's title folder")
 
@@ -66,8 +68,17 @@ set(third_party_sources
 	third_party/volk/volk.c)
 set_source_files_properties(${third_party_sources} PROPERTIES COMPILE_OPTIONS "-w")
 
-if(PS5_HOST_REFERENCE)
-	set(platform_source src/platform_host.c)
+# The Android TV app (android/build.sh): the reference build's code with android/platform_android.cpp for the system
+option(JF_ANDROID "build the Android TV app's library" OFF)
+if(JF_ANDROID)
+	set(PS5_HOST_REFERENCE ON)
+	set(NDK_GLUE ${ANDROID_NDK}/sources/android/native_app_glue)
+	set(platform_source ${ROOT}/android/platform_android.cpp ${ROOT}/android/video_codec.cpp ${ROOT}/android/sound_pass.cpp ${ROOT}/android/path_wrap.c ${NDK_GLUE}/android_native_app_glue.c)
+	set(app_root /app0)
+	set(surface_platform VK_USE_PLATFORM_HEADLESS_EXT PS5_HOST_REFERENCE JF_ANDROID "PS5_APP_ROOT=\"/app0\"")
+	set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS "main=mortalfin_main")
+elseif(PS5_HOST_REFERENCE)
+	set(platform_source src/platform_host.c src/port/pass_host.cpp)
 	set(app_root ${PS5_HOST_APP_ROOT})
 	set(surface_platform VK_USE_PLATFORM_HEADLESS_EXT PS5_HOST_REFERENCE "PS5_APP_ROOT=\"${PS5_HOST_APP_ROOT}\"")
 else()
@@ -92,15 +103,22 @@ add_library(samples OBJECT
 	src/jf/jf_probe.cpp
 	src/jf/jf_avio.cpp
 	src/jf/jf_player.cpp
-	src/jf/jf_locale.c
-	src/jf/jf_net.c
-	src/jf/jf_vdec_probe.c
-	src/jf/jf_audio_probe.c
-	src/jf/jf_hdrlab.cpp
+	src/jf/jf_playback_features.cpp
 	src/jf/jf_hdrpass.cpp
 	src/jf/jf_backdrop.cpp
-	src/jf/jf_hwdec.cpp
 	${platform_source})
+if(NOT PS5_HOST_REFERENCE)
+	# What only the console needs or has: libc stand-ins, its video decoder, its HDR switch
+	target_sources(samples PRIVATE
+		src/jf/jf_net.c
+		src/jf/jf_locale.c
+		src/jf/jf_vdec_probe.c
+		src/jf/jf_audio_probe.c
+		src/jf/jf_hdrlab.cpp
+		src/jf/jf_hwdec.cpp)
+else()
+	target_sources(samples PRIVATE src/port/port_stubs.cpp)
+endif()
 target_compile_definitions(samples PRIVATE
 	VK_EXAMPLE_PS5
 	"PS5_TITLE_NAME=\"${PS5_TITLE_NAME}\""
@@ -120,7 +138,7 @@ target_include_directories(samples PRIVATE
 	third_party/volk
 	src
 	src/jf
-	src/jf/include)
+	${JF_DEPS_INCLUDE})
 set_target_properties(samples PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON C_STANDARD 11)
 # Stage 18: dav1d (ps5/tools/build-dav1d.sh) when the project has it; AV1 files are refused without it
 set(JF_DAV1D_LIB ${ROOT}/vendor/dav1d-ps5/lib/libdav1d.a)
@@ -136,7 +154,7 @@ if(EXISTS ${ROOT}/.release)
 	target_compile_definitions(samples PRIVATE JF_RELEASE)
 	message(STATUS "Release build: no built-in server or login")
 endif()
-if(EXISTS ${JF_DAV1D_LIB})
+if(EXISTS ${JF_DAV1D_LIB} AND NOT JF_ANDROID)
 	target_compile_definitions(samples PRIVATE JF_HAVE_DAV1D)
 	target_include_directories(samples PRIVATE ${ROOT}/vendor/dav1d-ps5/include)
 	set(JF_EXTRA_LIBS ${JF_DAV1D_LIB})
@@ -147,7 +165,7 @@ endif()
 # Stage 45: mbedTLS (ps5/tools/build-mbedtls.sh) for https; without it an https address is refused with a message
 set(JF_MBEDTLS_DIR ${ROOT}/vendor/mbedtls-ps5)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${JF_MBEDTLS_DIR}/lib/libmbedtls.a)
-if(EXISTS ${JF_MBEDTLS_DIR}/lib/libmbedtls.a)
+if(EXISTS ${JF_MBEDTLS_DIR}/lib/libmbedtls.a AND NOT JF_ANDROID)
 	target_compile_definitions(samples PRIVATE JF_HAVE_MBEDTLS)
 	target_include_directories(samples PRIVATE ${JF_MBEDTLS_DIR}/include)
 	list(APPEND JF_EXTRA_LIBS ${JF_MBEDTLS_DIR}/lib/libmbedtls.a ${JF_MBEDTLS_DIR}/lib/libmbedx509.a ${JF_MBEDTLS_DIR}/lib/libmbedcrypto.a)
@@ -171,9 +189,27 @@ else()
 	file(REMOVE ${CMAKE_BINARY_DIR}/ui.txt)
 endif()
 
+if(JF_ANDROID)
+	target_include_directories(samples PRIVATE ${ROOT}/android ${NDK_GLUE} ${JF_DEPS_INCLUDE})
+	target_compile_definitions(samples PRIVATE JF_HAVE_DAV1D JF_HAVE_MBEDTLS)
+	target_compile_options(samples PRIVATE -U_FORTIFY_SOURCE)
+	set_target_properties(samples PROPERTIES POSITION_INDEPENDENT_CODE ON)
+	add_library(mortalfin SHARED $<TARGET_OBJECTS:samples>)
+	set(deps ${JF_DEPS_INCLUDE}/../lib)
+	set(wrap)
+	foreach(call fopen open opendir stat access mkdir chmod remove unlink rename)
+		list(APPEND wrap "-Wl,--wrap=${call}")
+	endforeach()
+	target_link_options(mortalfin PRIVATE ${wrap} -u ANativeActivity_onCreate -Wl,--gc-sections -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)
+	target_link_libraries(mortalfin PRIVATE ${deps}/libavformat.a ${deps}/libavcodec.a ${deps}/libswscale.a ${deps}/libswresample.a
+		${deps}/libavutil.a ${deps}/libdav1d.a ${deps}/libjson-c.a ${deps}/libmbedtls.a ${deps}/libmbedx509.a ${deps}/libmbedcrypto.a
+		android log aaudio mediandk z m dl)
+	return()
+endif()
+
 if(PS5_HOST_REFERENCE)
 	add_executable(ps5-samples-host $<TARGET_OBJECTS:samples>)
-	target_link_libraries(ps5-samples-host PRIVATE dl pthread)
+	target_link_libraries(ps5-samples-host PRIVATE avformat avcodec swscale swresample avutil dav1d json-c dl pthread)
 	return()
 endif()
 

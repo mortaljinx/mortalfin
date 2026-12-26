@@ -13,7 +13,7 @@ namespace vks
 {
 	UIOverlay::UIOverlay()
 	{
-#if defined(__ANDROID__)		
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)		
 		if (vks::android::screenDensity >= ACONFIGURATION_DENSITY_XXHIGH) {
 			scale = 3.5f;
 		}
@@ -79,7 +79,7 @@ namespace vks
 		// Create font texture
 		unsigned char* fontData;
 		int texWidth, texHeight;
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 		float scale = (float)vks::android::screenDensity / (float)ACONFIGURATION_DENSITY_MEDIUM;
 		AAsset* asset = AAssetManager_open(androidApp->activity->assetManager, "Roboto-Medium.ttf", AASSET_MODE_STREAMING);
 		if (asset) {

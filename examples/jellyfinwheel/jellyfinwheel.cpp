@@ -247,6 +247,7 @@ public:
 	hui::ui::Feedback feedback;
 	ps5ui::HoldToLeave leaving;
 	hui::gfx::DrawList leavingList;
+	hui::gfx::DrawList remoteList; // the remote's HOLD OK menu
 	hui::gfx::DrawList loadingList;
 	jfsetup::Screen signIn;
 	jfprofile::Menu profileMenu;
@@ -266,6 +267,7 @@ public:
 	jfp::Player player;
 	VideoSurface video;
 	std::uint32_t videoTex{ 0 };
+	double layerSince{ 0.0 }; // the decoder shows the film itself, behind this window (Android): since when; 0 no
 	// HDR10 playback (Stage 12)
 	jfhp::Pass hdrPass;
 	int hdrStep{ -1 }; // Stage 19: HDR brightness, steps of 5% above as mastered, 0..20
@@ -280,6 +282,21 @@ public:
 	int videoW{ 0 }, videoH{ 0 };
 	bool chaptersSet{ false };
 	float playerClock{ 0.0f };
+	jfp::SegmentPrompt introPrompt;
+	jfp::IntroPromptTimer introTimer;
+	jfp::SegmentPrompt outroPrompt;
+	jfp::SeekPreview seekPreview;
+	JfGatePlaybackExtras playbackExtras{};
+	bool playbackExtrasKnown{ false };
+	struct TrickplayTexture {
+		int sheetIndex;
+		int columns;
+		int rows;
+		std::uint32_t tex;
+		std::uint64_t lastUsed;
+	};
+	std::vector<TrickplayTexture> trickplayTextures;
+	std::uint64_t trickplayUseClock{ 0 };
 
 	// the player's panels, subtitles and badges
 	enum class Panel { none, tracks, info };
@@ -291,6 +308,8 @@ public:
 	int trackCol{ 0 }, trackRow{ 0 };
 	std::string noteText;
 	float noteClock{ 0.0f };
+	std::string wheelNotice;
+	float wheelNoticeClock{ 0.0f };
 	bool muteFocus{ false }; // Stage 20: the pad is on the mute button
 	// Stage 35: the title logo in place of the poster, and the chapter marks for the glass scrubber
 	std::uint32_t logoTex{ 0 };
@@ -330,6 +349,7 @@ public:
 	bool uiHiddenByPad{ false };
 	int autoNext{ 0 };      // 1 while the next episode is being asked for
 	double autoWait{ 0.0 };
+	bool outroCompleted{ false };
 	bool scrubbing{ false };
 	double scrubTarget{ 0.0 };
 	double retireAge{ 0.0 };
@@ -407,6 +427,7 @@ public:
 		controls.set_bounds({ 150.0f, 1080.0f - 130.0f - controlsHeight, 1502.0f, controlsHeight }); // Stage 35: the glass controls start at the left margin, the logo above them
 		context = std::make_unique<hui::app::Context>(hui::app::Context{ kit.fonts, kit.catalog, telemetry, choices });
 		jf_gate_start();
+		jfprofile::loadLook();
 		prepared = true;
 	}
 
@@ -474,6 +495,7 @@ public:
 	// A title's details, from what the server said
 	static void applyMeta(jf::Item &item, const JfGateMeta &meta)
 	{
+		item.id = meta.id ? meta.id : "";
 		item.titleText = meta.name ? meta.name : "";
 		item.kindRaw = meta.kind ? meta.kind : "";
 		item.kindText = (meta.genre && meta.genre[0]) ? std::string(meta.genre) : kindText(meta.kind ? meta.kind : "");
@@ -513,6 +535,7 @@ public:
 		item.letter = (first >= 'A' && first <= 'Z') ? first : '#';
 		item.favorite = meta.favorite != 0;
 		item.watched = meta.watched != 0;
+		item.watchedPending = meta.watched_pending != 0;
 		item.fresh = meta.added_days >= 0 && meta.added_days <= 14;
 		item.ready = true;
 		item.bind();
@@ -573,12 +596,12 @@ public:
 			break;
 		case 4:
 			if (empty) {
-				text = "No favourites yet: press Triangle on a title";
+				text = ::jfremote::active() ? "No favourites yet: hold OK on a title" : "No favourites yet: press Triangle on a title";
 			}
 			break;
 		case 5:
 			if (jf::searchText().empty()) {
-				text = "Press Cross to search your libraries";
+				text = ::jfremote::words("Press Cross to search your libraries");
 			} else if (empty) {
 				text = "No titles match \"" + jf::searchText() + "\"";
 			} else if (!state.built) {
@@ -771,6 +794,36 @@ public:
 	// What the design asked for since the last frame: a new sort, a favourite, a search
 	void handleRequests()
 	{
+		if (!jf::actionNotice().empty()) {
+			wheelNotice = jf::actionNotice();
+			wheelNoticeClock = 6.0f;
+			jf::actionNotice().clear();
+		}
+		JfGateWatchedResult watched{};
+		while (jf_gate_take_watched_result(&watched)) {
+			if (watched.success)
+				++jf::watchedRevision();
+			for (size_t category = 0; category < jf::lists().size(); ++category) {
+				jf::List &list = *jf::lists()[category];
+				for (const auto &item : list.items) {
+					if (item->id != watched.item_id)
+						continue;
+					item->watchedPending = false;
+					if (watched.success) {
+						item->watched = watched.watched != 0;
+						item->progress = 0.0f;
+						item->resumeSeconds = 0.0f;
+					}
+				}
+				if (watched.success && ((list.kind >= 1 && list.kind <= 4) ||
+				    (list.kind == 0 && list.filter == 1)))
+					states[category].dirty = true;
+			}
+			if (!watched.success) {
+				wheelNotice = "Could not update watched status on the server";
+				wheelNoticeClock = 6.0f;
+			}
+		}
 		for (const jf::ViewRequest &request : jf::viewRequests()) {
 			jf_gate_set_view(request.category, request.sort, request.filter);
 		}
@@ -800,7 +853,9 @@ public:
 		for (size_t category = 0; category < jf::lists().size(); category++) {
 			ListState &state = states[category];
 			const int kind = jf::lists()[category]->kind;
-			if (!state.built || kind < 1 || kind > 4) {
+			const bool refreshable = (kind >= 1 && kind <= 4) ||
+			                         (kind == 0 && jf::lists()[category]->filter == 1 && state.dirty);
+			if (!state.built || !refreshable) {
 				continue;
 			}
 			const bool shown = static_cast<int>(category) == view.category;
@@ -1025,6 +1080,14 @@ public:
 		choices.music_volume = 0;
 			kit.apply(choices);
 			feedback.play(hui::audio::Cue::welcome);
+			if (!accountWas.empty()) {
+				char now[400];
+				jf_gate_auth_text(5, now, sizeof(now));
+				if (accountWas != now) {
+					jfseerr::Screen::forgetSession(); // the Seerr sign-in belonged to the other account
+				}
+				accountWas.clear();
+			}
 			std::cerr << "JFGATE: the wheel is up, " << jf::lists().size() << " libraries" << std::endl;
 		}
 
@@ -1038,7 +1101,7 @@ public:
 		const int authNow = jf_gate_auth_state();
 		if (authNow == 1 || authNow == 2) {
 			// No session yet: the sign-in pages (server, profile, password or Quick Connect)
-			signIn.update(kit.input(), dt, feedback);
+			signIn.update(readInput(dt), dt, feedback);
 			signIn.draw(loadingList, kit.fonts);
 		} else {
 			if (message[0]) {
@@ -1053,6 +1116,7 @@ public:
 		kit.renderer.begin();
 		kit.renderer.draw(loadingList);
 		kit.renderer.draw(brandList);
+		drawRemoteMenu(dt);
 		kit.renderer.draw(leavingList);
 		buildKitCommandBuffer();
 		submitFrame();
@@ -1204,6 +1268,8 @@ public:
 		if (!found || !found->ready || !found->playable) {
 			return;
 		}
+		jf_gate_playback_extras_clear();
+		resetPlaybackExtras();
 		const jf::Item &item = *found;
 		if (!video.view) {
 			if (!video.create(physicalDevice, device, queue, vulkanDevice->queueFamilyIndices.graphics)) {
@@ -1212,20 +1278,28 @@ public:
 			}
 			videoTex = kit.renderer.import_texture(video.view);
 		}
+		prefs = jfprofile::playPrefs();
+		introAutoDone = outroAutoDone = false;
 		controls.style.theme = filmTheme();
+		playColour = controls.style.theme.primary;
+		if (prefs.matchColour && item.hasPoster) {
+			playColour = item.accent; // until its logo is here, and for a logo in plain white
+			controls.style.theme.primary = playColour;
+		}
 		controls.title.clear(); // Stage 20: no title and kind over the picture, the poster stays
 		controls.artist.clear();
 		muteFocus = false;
 		controls.set_duration(item.durationSeconds);
 		const jf::PlayOptions options = ::jf::playOptions();
 		::jf::playOptions() = jf::PlayOptions();
-		const float resume = options.fromStart ? 0.0f : item.resumeSeconds;
+		const float resume = options.fromStart ? 0.0f : std::max(0.0f, item.resumeSeconds - static_cast<float>(prefs.resumeBack));
 		controls.set_position(resume, true);
 		controls.set_buffered(0.0f);
 		controls.set_chapters({});
 		controls.set_playing(true);
 		controls.wake();
 		videoW = videoH = 0;
+		layerSince = 0.0;
 		chaptersSet = false;
 		playingItem = gateIndex;
 		jf_logo_want(gateIndex); // Stage 35
@@ -1233,6 +1307,7 @@ public:
 		chapterTimes.clear();
 		subFont = jfprofile::readText("/data/jf-sub-size") == "s" ? 34 : jfprofile::readText("/data/jf-sub-size") == "l" ? 54 : 42; // Stage 36
 		playerActive = true;
+		outroCompleted = false;
 		jf_gate_pause(1); // the stream has the network
 		panel = Panel::none;
 		playDetState = 0;
@@ -1305,6 +1380,9 @@ public:
 	// Called before every frame of a film: the first time the film turns out to be HDR10 the output is switched
 	void hdrUpdate()
 	{
+#if defined(JF_ANDROID)
+		hdrTried = true; // the system switches the display itself, for the decoder's layer
+#endif
 		if (hdrOn || hdrTried) {
 			return;
 		}
@@ -1375,19 +1453,39 @@ public:
 		VK_CHECK_RESULT(vkEndCommandBuffer(cmd));
 	}
 
+	bool markOutroWatched()
+	{
+		const bool marked = player.closeAndMarkWatched();
+		outroCompleted = true;
+		if (!marked) {
+			wheelNotice = "Could not mark this item watched on the server";
+			wheelNoticeClock = 6.0f;
+		} else if (jf::Item *item = itemFor(playingItem)) {
+			item->watched = true;
+			item->progress = 0.0f;
+			item->resumeSeconds = 0.0f;
+		}
+		return marked;
+	}
+
 	void stopPlayback()
 	{
+		layerSince = 0.0;
+		defaultClearColor.float32[3] = 1.0f;
 		const double position = player.position();
 		const double duration = player.duration();
 		player.close();
+		jf_gate_playback_extras_clear();
+		resetPlaybackExtras();
 		hdrLeave();
 		jf::Item *item = itemFor(playingItem);
-		if (item && duration > 0.0) {
+		if (item && !outroCompleted && duration > 0.0) {
 			const double fraction = position / duration;
 			item->watched = item->watched || fraction > 0.95;
 			item->progress = fraction > 0.95 ? 0.0f : static_cast<float>(std::max(0.0, fraction));
 			item->resumeSeconds = fraction > 0.95 ? 0.0f : static_cast<float>(position);
 		}
+		outroCompleted = false;
 		playerActive = false;
 		playingItem = -1;
 		jf_logo_want(-1);
@@ -1676,7 +1774,8 @@ public:
 		const jfp::Info info = player.info();
 		const bool hdr = info.range != "SDR" && !info.range.empty();
 		std::vector<std::pair<std::string, std::string>> rows;
-		rows.push_back({ "Method", "Direct Play" });
+		rows.push_back({ "Method", !info.converted ? std::string("Direct Play")
+			: "Converted by the server" + (info.convertedBy.empty() ? std::string() : " (" + info.convertedBy + ")") });
 		rows.push_back({ "Container", info.container.empty() ? "-" : upperText(info.container) });
 		{
 			char text[96];
@@ -1704,7 +1803,9 @@ public:
 		}
 		{
 			std::string out = "SDR";
-			if (info.hdrOutput) {
+			if (info.dolbyOutput) {
+				out = "Dolby Vision, by the device's own decoder";
+			} else if (info.hdrOutput) {
 				out = "HDR10 to the display, as it is (peak " + std::to_string(info.peakNits) + " nits)";
 			} else if (info.toneMapped) {
 				out = "SDR, tone-mapped from " + std::to_string(info.peakNits) + " nits";
@@ -1720,10 +1821,10 @@ public:
 				std::snprintf(text, sizeof(text), "%.1f GB", static_cast<double>(playDet.file_size) / 1.0e9);
 				rows.push_back({ "File", text });
 			}
-			if (playDet.critic > 0.0f) {
+			if (playDet.critic > 0.0f && ::jf::look().critics) {
 				rows.push_back({ "Critics", std::to_string(static_cast<int>(playDet.critic + 0.5f)) + "%" });
 			}
-			if (playDet.community > 0.0f) {
+			if (playDet.community > 0.0f && ::jf::look().viewers) {
 				char text[16];
 				std::snprintf(text, sizeof(text), "%.1f / 10", static_cast<double>(playDet.community));
 				rows.push_back({ "Viewers", text });
@@ -1745,7 +1846,7 @@ public:
 
 	// Stage 37: picture subtitles. They keep the place the disc gave them, except that on a wide film they move into the
 	// black bar when they fit (and lift clear of the controls); true when one is showing
-	bool drawSubtitlePictures(hui::gfx::DrawList &list, float controlsShown)
+	bool drawSubtitlePictures(hui::gfx::DrawList &list, float controlsShown, const hui::gfx::Rect *skip)
 	{
 		const std::vector<jfp::SubPicture> pics = player.subtitlePictures(player.position());
 		for (size_t i = 0; i < picTex.size();) {
@@ -1813,6 +1914,15 @@ public:
 			const float barTop = 1080.0f - bar * 0.5f - (bottom - top) * 0.5f; // centred in the lower bar
 			dy = (barTop - top) * away + lift * (1.0f - away);
 		}
+		if (skip) {
+			float left = 1920.0f, right = 0.0f;
+			for (const Placed &p : placed) {
+				left = std::min(left, p.r.x);
+				right = std::max(right, p.r.x + p.r.w);
+			}
+			dy -= jfp::subtitleLiftForPrompt(left, top + dy, right, bottom + dy,
+				skip->x, skip->y, skip->x + skip->w, skip->y + skip->h);
+		}
 		for (const Placed &p : placed) {
 			list.image(p.tex, { p.r.x, p.r.y + dy, p.r.w, p.r.h }, hui::gfx::kFullUv, hui::gfx::Color{ 1, 1, 1, 1 }, 0.0f);
 		}
@@ -1820,9 +1930,9 @@ public:
 	}
 
 	// The line the file says now, white with a dark edge, near the bottom
-	void drawSubtitle(hui::gfx::DrawList &list, float controlsShown)
+	void drawSubtitle(hui::gfx::DrawList &list, float controlsShown, const hui::gfx::Rect *skip)
 	{
-		if (drawSubtitlePictures(list, controlsShown)) {
+		if (drawSubtitlePictures(list, controlsShown, skip)) {
 			return;
 		}
 		const std::string text = player.subtitleAt(player.position());
@@ -1854,15 +1964,32 @@ public:
 				baseline = inBar * away + (1010.0f - 260.0f) * (1.0f - away);
 			}
 		}
+		if (skip) {
+			float width = 0.0f;
+			for (const std::string &line : lines)
+				width = std::max(width, kit.fonts.semibold.measure(line, subFont));
+			const float top = baseline - lineGap * static_cast<float>(lines.size() - 1) -
+				kit.fonts.semibold.font->ascent(static_cast<float>(subFont));
+			const float bottom = baseline + kit.fonts.semibold.font->descent(static_cast<float>(subFont));
+			baseline -= jfp::subtitleLiftForPrompt(960.0f - width * 0.5f, top, 960.0f + width * 0.5f, bottom,
+				skip->x, skip->y, skip->x + skip->w, skip->y + skip->h);
+		}
+		static constexpr hui::gfx::Color subColours[4] = { { 1, 1, 1, 1 }, { 1.0f, 0.88f, 0.25f, 1 }, { 0.78f, 0.78f, 0.80f, 1 }, { 0.45f, 0.92f, 1.0f, 1 } };
 		for (size_t i = 0; i < lines.size(); i++) {
 			const float y = baseline - lineGap * static_cast<float>(lines.size() - 1 - i);
-			for (const float dx : { -2.5f, 2.5f }) {
-				for (const float dy : { -2.5f, 2.5f }) {
-					hui::ui::text(list, kit.fonts.semibold, lines[i].c_str(), 960.0f + dx, y + dy, subFont,
-						hui::gfx::Color{ 0, 0, 0, 0.9f }, hui::gfx::Align::center);
-				}
+			if (prefs.subBox && !lines[i].empty()) {
+				const float w = kit.fonts.semibold.measure(lines[i].c_str(), subFont) + 36.0f;
+				list.rounded_rect({ 960.0f - w * 0.5f, y - lineGap * 0.80f, w, lineGap }, 8.0f, hui::gfx::Color{ 0, 0, 0, 0.72f });
 			}
-			hui::ui::text(list, kit.fonts.semibold, lines[i].c_str(), 960.0f, y, subFont, hui::gfx::Color{ 1, 1, 1, 1 },
+			const float offsets[][2] = {
+				{ -1.5f, 0.0f }, { 1.5f, 0.0f }, { 0.0f, -1.5f }, { 0.0f, 1.5f },
+				{ -1.06f, -1.06f }, { 1.06f, -1.06f }, { -1.06f, 1.06f }, { 1.06f, 1.06f }
+			};
+			for (const auto &offset : offsets) {
+				hui::ui::text(list, kit.fonts.semibold, lines[i].c_str(), 960.0f + offset[0], y + offset[1], subFont,
+					hui::gfx::Color{ 0, 0, 0, 0.9f }, hui::gfx::Align::center);
+			}
+			hui::ui::text(list, kit.fonts.semibold, lines[i].c_str(), 960.0f, y, subFont, subColours[prefs.subColour],
 				hui::gfx::Align::center);
 		}
 	}
@@ -1882,7 +2009,9 @@ public:
 		x = drawTag(list, x, cy, size, hui::gfx::Color{ 1, 1, 1, 0.92f }, ink, shown);
 		// What reaches the display: a Dolby Vision file plays as its HDR10 picture, a tone-mapped one as SDR,
 		// and every sound is decoded to PCM for the console (so it is the channels that count, not "Atmos")
-		if (info.hdrOutput) {
+		if (info.dolbyOutput) {
+			x = drawTag(list, x, cy, "DOLBY VISION", hui::gfx::Color{ 1.0f, 0.82f, 0.4f, 1.0f }, ink, shown);
+		} else if (info.hdrOutput) {
 			x = drawTag(list, x, cy, "HDR10", hui::gfx::Color{ 1.0f, 0.82f, 0.4f, 1.0f }, ink, shown);
 		} else if (info.toneMapped) {
 			x = drawTag(list, x, cy, "SDR", soft, hui::gfx::Color{ 1, 1, 1, 1 }, shown);
@@ -1899,13 +2028,13 @@ public:
 		float rx = 150.0f;
 		const float ry = 112.0f;
 		char text[48];
-		if (playDetState == 1 && playDet.critic > 0.0f) {
+		if (playDetState == 1 && playDet.critic > 0.0f && ::jf::look().critics) {
 			list.circle(rx + 10.0f, ry - 8.0f, 10.0f, hui::gfx::Color{ 0.98f, 0.35f, 0.24f, shown });
 			std::snprintf(text, sizeof(text), "%d%% critics", static_cast<int>(playDet.critic + 0.5f));
 			hui::ui::text(list, kit.fonts.semibold, text, rx + 30.0f, ry, 24, hui::gfx::Color{ 1, 1, 1, 0.85f * shown });
 			rx += 30.0f + kit.fonts.semibold.measure(text, 24) + 34.0f;
 		}
-		if (playDetState == 1 && playDet.community > 0.0f) {
+		if (playDetState == 1 && playDet.community > 0.0f && ::jf::look().viewers) {
 			list.star(rx + 10.0f, ry - 8.0f, 11.0f, hui::gfx::Color{ 1.0f, 0.82f, 0.4f, shown });
 			std::snprintf(text, sizeof(text), "%.1f viewers", static_cast<double>(playDet.community));
 			hui::ui::text(list, kit.fonts.semibold, text, rx + 30.0f, ry, 24, hui::gfx::Color{ 1, 1, 1, 0.85f * shown });
@@ -1935,8 +2064,8 @@ public:
 		layout.cy = 1034.0f;
 		layout.item_gap = 52.0f;
 		layout.font = &kit.fonts.regular;
-		const float width = hui::ui::measure_hints(kit.fonts, hints, hintCount, layout);
-		hui::ui::draw_hints(list, kit.fonts, style, hints, hintCount, 960.0f - width * 0.5f, false, layout);
+		const float width = ::jfremote::measureHints(kit.fonts, hints, hintCount, layout);
+		::jfremote::drawHints(list, kit.fonts, style, hints, hintCount, 960.0f - width * 0.5f, false, layout);
 	}
 
 	// Stage 20: the film's overlay. The theme with the play button in its own colour (/data/jf-play-colour: six hex digits)
@@ -1957,6 +2086,10 @@ public:
 		t.on_primary = hui::gfx::Color{ 1.0f, 1.0f, 1.0f, 1.0f };
 		return t;
 	}
+
+	jfprofile::PlayPrefs prefs; // read when a film starts
+	hui::gfx::Color playColour{ 0.67f, 0.36f, 0.76f, 1.0f }; // what the play button is going to
+	bool introAutoDone{ false }, outroAutoDone{ false };
 
 	static constexpr float kPosterW = 110.0f, kPosterH = 165.0f;
 
@@ -1988,6 +2121,89 @@ public:
 		picTex.clear();
 	}
 
+	void clearTrickplayTextures()
+	{
+		for (const TrickplayTexture &texture : trickplayTextures) {
+			retired.push_back(texture.tex);
+		}
+		trickplayTextures.clear();
+		trickplayUseClock = 0;
+	}
+
+	void resetPlaybackExtras()
+	{
+		introPrompt.reset();
+		introTimer.reset();
+		outroPrompt.reset();
+		seekPreview.reset();
+		playbackExtras = {};
+		playbackExtrasKnown = false;
+		clearTrickplayTextures();
+	}
+
+	void pollPlaybackExtras()
+	{
+		if (playbackExtrasKnown || playingItem < 0) {
+			return;
+		}
+		JfGatePlaybackExtras result{};
+		if (!jf_gate_playback_extras_get(playingItem, &result) || result.state != 1) {
+			return;
+		}
+		playbackExtras = result;
+		playbackExtrasKnown = true;
+		if (result.has_intro) {
+			introPrompt.setSegment({ result.intro_start, result.intro_end });
+		}
+		if (result.has_outro) {
+			outroPrompt.setSegment({ result.outro_start, result.outro_end });
+		}
+	}
+
+	void takeTrickplayImages()
+	{
+		JfGateTrickplayImage image{};
+		while (jf_gate_trickplay_take(&image)) {
+			if (image.gate_index != playingItem || !image.rgba || image.width <= 0 || image.height <= 0) {
+				std::free(image.rgba);
+				continue;
+			}
+			if (!playbackExtrasKnown || playbackExtras.trickplay_width <= 0 || playbackExtras.trickplay_height <= 0 ||
+				image.width % playbackExtras.trickplay_width != 0 || image.height % playbackExtras.trickplay_height != 0) {
+				std::free(image.rgba);
+				continue;
+			}
+			const int columns = image.width / playbackExtras.trickplay_width;
+			const int rows = image.height / playbackExtras.trickplay_height;
+			if (columns < 1 || columns > playbackExtras.trickplay_tile_width ||
+				rows < 1 || rows > playbackExtras.trickplay_tile_height) {
+				std::free(image.rgba);
+				continue;
+			}
+			const std::uint32_t texture = kit.renderer.create_texture(image.width, image.height, image.rgba);
+			std::free(image.rgba);
+			if (!texture) {
+				continue;
+			}
+			for (size_t i = 0; i < trickplayTextures.size();) {
+				if (trickplayTextures[i].sheetIndex == image.sheet_index) {
+					retired.push_back(trickplayTextures[i].tex);
+					trickplayTextures.erase(trickplayTextures.begin() + static_cast<std::ptrdiff_t>(i));
+				} else {
+					++i;
+				}
+			}
+			if (trickplayTextures.size() >= 2) {
+				const auto oldest = std::min_element(trickplayTextures.begin(), trickplayTextures.end(),
+					[](const TrickplayTexture &a, const TrickplayTexture &b) { return a.lastUsed < b.lastUsed; });
+				jf_gate_trickplay_forget(playingItem, oldest->sheetIndex);
+				retired.push_back(oldest->tex);
+				trickplayTextures.erase(oldest);
+			}
+			trickplayTextures.push_back({ image.sheet_index, columns, rows, texture, ++trickplayUseClock });
+		}
+	}
+
 	void takeLogo()
 	{
 		JfBackdrop got;
@@ -1996,8 +2212,64 @@ public:
 			logoTex = kit.renderer.create_texture(got.width, got.height, got.rgba);
 			logoW = got.width;
 			logoH = got.height;
+			if (playerActive && prefs.matchColour) {
+				hui::gfx::Color c;
+				if (mainColour(got.rgba, got.width, got.height, &c)) {
+					playColour = c;
+				}
+				std::cerr << "PLAYER: play button " << static_cast<int>(playColour.r * 255) << "," << static_cast<int>(playColour.g * 255) << ","
+						  << static_cast<int>(playColour.b * 255) << std::endl;
+			}
 			std::free(got.rgba);
 		}
+	}
+
+	// The colour a logo is known by: the strongest hue in it, made light enough for a button. false when it has none
+	// (white, grey or black lettering)
+	static bool mainColour(const unsigned char *rgba, int w, int h, hui::gfx::Color *out)
+	{
+		constexpr int kHues = 24;
+		double weight[kHues] = {}, sum[kHues][3] = {}, all = 0.0;
+		const int step = std::max(1, w * h / 60000);
+		for (int i = 0; i < w * h; i += step) {
+			const unsigned char *p = rgba + 4 * i;
+			if (p[3] < 100) {
+				continue;
+			}
+			all += 1.0;
+			const double r = p[0] / 255.0, g = p[1] / 255.0, b = p[2] / 255.0;
+			const double top = std::max({ r, g, b }), low = std::min({ r, g, b }), d = top - low;
+			if (top < 0.22 || d < 0.22 * top) {
+				continue;
+			}
+			const double hue = top == r ? std::fmod((g - b) / d + 6.0, 6.0) : top == g ? (b - r) / d + 2.0 : (r - g) / d + 4.0;
+			const int k = std::min(kHues - 1, static_cast<int>(hue / 6.0 * kHues));
+			const double much = d; // strong colours count for more
+			weight[k] += much;
+			sum[k][0] += r * much;
+			sum[k][1] += g * much;
+			sum[k][2] += b * much;
+		}
+		int best = 0;
+		double most = 0.0;
+		for (int k = 0; k < kHues; k++) {
+			const double near = weight[k] + 0.6 * (weight[(k + 1) % kHues] + weight[(k + kHues - 1) % kHues]);
+			if (near > most) {
+				most = near;
+				best = k;
+			}
+		}
+		if (all < 50.0 || most < all * 0.03 || weight[best] <= 0.0) {
+			return false;
+		}
+		double c[3];
+		for (int i = 0; i < 3; i++) {
+			c[i] = sum[best][i] / weight[best];
+		}
+		const double top = std::max({ c[0], c[1], c[2] });
+		const double lift = top < 0.72 ? 0.72 / top : 1.0;
+		*out = hui::gfx::Color{ static_cast<float>(c[0] * lift), static_cast<float>(c[1] * lift), static_cast<float>(c[2] * lift), 1.0f };
+		return true;
 	}
 
 	void drawFilmLogo(hui::gfx::DrawList &list, float shown)
@@ -2034,11 +2306,14 @@ public:
 		const hui::gfx::Color accent = controls.style.theme.primary;
 		const float round = r.h * 0.5f;
 		if (focus) {
-			list.glow(r, round, 22.0f, accent.with_alpha(0.30f + 0.14f * breath));
-			list.rounded_rect(r, round, white);
+			list.glow(r, round, primary ? 30.0f : 22.0f, accent.with_alpha((primary ? 0.45f : 0.30f) + 0.14f * breath));
+			if (primary) { // it keeps its colour: a white ring says the focus is here
+				list.rounded_rect({ r.x - 5.0f, r.y - 5.0f, r.w + 10.0f, r.h + 10.0f }, round + 5.0f, white);
+			}
+			list.rounded_rect(r, round, primary ? accent : white);
 		} else if (primary) {
-			list.rounded_rect(r, round, accent.with_alpha(0.55f));
-			list.gradient_rect(r, round, white.with_alpha(0.18f), white.with_alpha(0.0f));
+			list.rounded_rect(r, round, accent.with_alpha(0.85f));
+			list.gradient_rect(r, round, white.with_alpha(0.16f), white.with_alpha(0.0f));
 			list.bordered_rect(r, round, clear, 1.5f, white.with_alpha(0.34f));
 		} else {
 			list.rounded_rect(r, round, white.with_alpha(0.12f));
@@ -2101,7 +2376,8 @@ public:
 			}
 			const bool focus = controls.focus() == c && !muteFocus;
 			glassPill(list, r, focus, c == MediaControl::play, breath);
-			const Color icon = focus ? ink : white;
+			const bool pale = accent.r * 0.30f + accent.g * 0.59f + accent.b * 0.11f > 0.62f;
+			const Color icon = c == MediaControl::play ? (pale ? ink : white) : focus ? ink : white;
 			const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f, k = r.w / 56.0f;
 			if (c == MediaControl::play) {
 				if (controls.playing()) {
@@ -2208,13 +2484,126 @@ public:
 			hui::gfx::Color{ 0.0f, 0.0f, 0.0f, 0.7f * shown });
 	}
 
+	hui::gfx::Rect skipPromptRect() const
+	{
+		return { 1390.0f, jfp::skipPromptTop(controls.bounds().y, controls.visibility()), 420.0f, 82.0f };
+	}
+
+	void drawSkipPrompt(hui::gfx::DrawList &list, const char *label, float progress = -1.0f)
+	{
+		using hui::gfx::Color;
+		using hui::gfx::Rect;
+		const Rect r = skipPromptRect();
+		const Color white{ 1, 1, 1, 1 };
+		const Color accent = controls.style.theme.primary;
+		list.glow(r, 18.0f, 22.0f, accent.with_alpha(0.28f));
+		list.rounded_rect(r, 18.0f, Color{ 0.025f, 0.035f, 0.06f, 0.91f });
+		if (progress >= 0.0f && progress < 1.0f) {
+			list.push_clip({ r.x, r.y, r.w * std::clamp(progress, 0.0f, 1.0f), r.h });
+			list.rounded_rect(r, 18.0f, hui::gfx::mix(Color{ 0.025f, 0.035f, 0.06f, 1.0f }, accent, 0.65f));
+			list.pop_clip();
+		}
+		list.bordered_rect(r, 18.0f, Color{ 0, 0, 0, 0 }, 1.5f, white.with_alpha(0.34f));
+		hui::ui::text(list, kit.fonts.semibold, label, r.x + 125.0f, r.y + 35.0f, 25, white,
+			hui::gfx::Align::center);
+		hui::ui::text(list, kit.fonts.regular, ::jfremote::active() ? "PRESS OK" : "TRIANGLE", r.x + 308.0f, r.y + 51.0f, 14,
+			white.with_alpha(0.72f), hui::gfx::Align::center);
+	}
+
+	void drawTrickplayPreview(hui::gfx::DrawList &list, double seconds, bool linger = false)
+	{
+		if (!playbackExtrasKnown || playbackExtras.state != 1 || !std::isfinite(seconds)) {
+			return;
+		}
+		jfp::TrickplayInfo info;
+		info.width = playbackExtras.trickplay_width;
+		info.height = playbackExtras.trickplay_height;
+		info.tileWidth = playbackExtras.trickplay_tile_width;
+		info.tileHeight = playbackExtras.trickplay_tile_height;
+		info.thumbnailCount = playbackExtras.trickplay_count;
+		info.interval = playbackExtras.trickplay_interval;
+		if (!info.valid()) {
+			return;
+		}
+		jfp::ThumbnailLocation location{};
+		if (!jfp::mapThumbnail(info, seconds, &location)) {
+			return;
+		}
+		jf_gate_trickplay_request(playingItem, location.sheet);
+
+		using hui::gfx::Color;
+		using hui::gfx::Rect;
+		const Rect frame{ 760.0f, 342.0f, 400.0f, 258.0f };
+		const Color white{ 1, 1, 1, 1 };
+		list.rounded_rect(frame, 14.0f, Color{ 0.025f, 0.035f, 0.06f, 0.94f });
+		list.bordered_rect(frame, 14.0f, Color{ 0, 0, 0, 0 }, 1.5f, white.with_alpha(0.25f));
+
+		const float previewWidth = frame.w - 24.0f;
+		const float previewHeight = frame.h - 58.0f;
+		const float aspect = static_cast<float>(info.width) / static_cast<float>(info.height);
+		float imageWidth = previewWidth;
+		float imageHeight = imageWidth / aspect;
+		if (imageHeight > previewHeight) {
+			imageHeight = previewHeight;
+			imageWidth = imageHeight * aspect;
+		}
+		const Rect imageRect{ frame.x + (frame.w - imageWidth) * 0.5f, frame.y + 10.0f, imageWidth, imageHeight };
+
+		TrickplayTexture *found = nullptr;
+		for (TrickplayTexture &texture : trickplayTextures) {
+			if (texture.sheetIndex == location.sheet) {
+				found = &texture;
+				break;
+			}
+		}
+		if (found) {
+			if (linger) {
+				seekPreview.ready();
+			}
+			found->lastUsed = ++trickplayUseClock;
+			const Rect uv{ static_cast<float>(location.x) / static_cast<float>(found->columns),
+				static_cast<float>(location.y) / static_cast<float>(found->rows),
+				1.0f / static_cast<float>(found->columns), 1.0f / static_cast<float>(found->rows) };
+			list.image(found->tex, imageRect, uv, white, 8.0f);
+		} else {
+			list.rounded_rect(imageRect, 8.0f, Color{ 1, 1, 1, 0.08f });
+			hui::ui::text(list, kit.fonts.semibold, "LOADING PREVIEW", imageRect.x + imageRect.w * 0.5f,
+				imageRect.y + imageRect.h * 0.5f + 8.0f, 19, white.with_alpha(0.72f), hui::gfx::Align::center);
+		}
+
+		const int wholeSeconds = static_cast<int>(std::clamp(seconds, 0.0, 359999.0));
+		char stamp[24];
+		if (wholeSeconds >= 3600) {
+			std::snprintf(stamp, sizeof(stamp), "%d:%02d:%02d", wholeSeconds / 3600, (wholeSeconds / 60) % 60, wholeSeconds % 60);
+		} else {
+			std::snprintf(stamp, sizeof(stamp), "%d:%02d", wholeSeconds / 60, wholeSeconds % 60);
+		}
+		hui::ui::text(list, kit.fonts.semibold, stamp, frame.x + frame.w * 0.5f, frame.y + frame.h - 10.0f, 18,
+			white.with_alpha(0.9f), hui::gfx::Align::center);
+	}
+
+	void seekFromControls(double seconds, bool showPreview = true)
+	{
+		const double duration = player.duration();
+		introPrompt.observeSeek(seconds, duration);
+		introTimer.reset();
+		outroPrompt.observeSeek(seconds, duration);
+		if (showPreview && std::isfinite(seconds) && duration > 0.0) {
+			seekPreview.show(std::clamp(seconds, 0.0, std::max(0.0, duration - 2.0)));
+		} else if (!showPreview) {
+			seekPreview.reset();
+		}
+		player.seek(seconds);
+	}
+
 	void renderPlayer()
 	{
 		hdrUpdate();
 		prepareFrame();
 		const float dt = std::min(frameTimer, 0.05f);
 		playerClock += dt;
-		hui::InputFrame input = kit.input();
+		seekPreview.tick(dt);
+		hui::InputFrame input = readInput(dt);
 		holdOptions(dt);
 		updateTelemetry();
 		pollPlayDetails(dt);
@@ -2225,6 +2614,24 @@ public:
 				noteClock = 3.0f;
 			}
 			noteClock = std::max(0.0f, noteClock - dt);
+		}
+		{ // the play button eases into the film's colour
+			hui::gfx::Color &c = controls.style.theme.primary;
+			c = hui::gfx::mix(c, playColour, 1.0f - std::exp(-5.0f * dt)).with_alpha(1.0f);
+		}
+		// On a remote, holding OK opens the menu with the controls away too, and the film plays on. (Their legend offers these
+		// lines only while it is on the screen, and with nothing to offer OK would pause at once.)
+		const bool menuPick = ::jfremote::active() && input.is_pressed(hui::Action::north);
+		if (::jfremote::active() && panel == Panel::none) {
+			::jfremote::offer("Audio and subtitles", hui::Action::north);
+			::jfremote::offer("Info", hui::Action::menu);
+		}
+		// On a remote, OK answers a Skip button that has come up by itself (the controls are hidden, so OK has no other use)
+		if (::jfremote::active() && controls.hidden() && panel == Panel::none && input.is_pressed(hui::Action::confirm)) {
+			const double at = player.position(), length = player.duration();
+			if ((prefs.intro != 2 && introPrompt.visible(at, length) && introTimer.visible(false)) || (prefs.outro != 2 && outroPrompt.visible(at, length))) {
+				input.pressed = (input.pressed & ~hui::action_bit(hui::Action::confirm)) | hui::action_bit(hui::Action::north);
+			}
 		}
 		// While a panel is up the pad belongs to it: the controls and the player see an idle pad
 		const hui::InputFrame padInput = input;
@@ -2237,7 +2644,12 @@ public:
 		jfp::Frame picture;
 		if (player.present(&picture)) {
 			bool shown = false;
-			if (picture.hdr) {
+			if (picture.layer) {
+				if (layerSince == 0.0) {
+					layerSince = now_seconds();
+				}
+				shown = true;
+			} else if (picture.hdr) {
 				if (hdrOn && hdrPass.uploadHdr(reinterpret_cast<const std::uint16_t *>(picture.rgba), picture.width, picture.height)) {
 					if (videoMode != 2) {
 						say("HDR: the first HDR10 picture, %dx%d", picture.width, picture.height);
@@ -2247,6 +2659,7 @@ public:
 				}
 			} else {
 				video.upload(picture.rgba, picture.width, picture.height);
+				layerSince = 0.0; // software decoding took over
 				videoMode = 1;
 				shown = true;
 			}
@@ -2256,8 +2669,17 @@ public:
 			}
 		}
 		takeLogo();
+		pollPlaybackExtras();
+		takeTrickplayImages();
 		const jfp::State state = player.state();
 		const bool running = state == jfp::State::buffering || state == jfp::State::playing || state == jfp::State::paused;
+		const double duration = player.duration();
+		const bool introEligible = running && prefs.intro != 2 && introPrompt.visible(player.position(), duration);
+		introTimer.update(introEligible, state == jfp::State::playing, dt);
+		const bool introPromptVisible = introEligible && panel == Panel::none &&
+			introTimer.visible(!controls.hidden() && !uiHiddenByPad);
+		const bool outroEligible = running && prefs.outro != 2 && outroPrompt.visible(player.position(), duration);
+		const bool outroPromptVisible = outroEligible && panel == Panel::none && !introEligible;
 		if (running) {
 			if (!chaptersSet) {
 				std::vector<hui::ui::MediaChapter> list;
@@ -2282,7 +2704,7 @@ public:
 		if (running) {
 			if (panelWasOpen && padInput.is_pressed(hui::Action::back)) {
 				panel = Panel::none;
-			} else {
+			} else if (menuPick || !((introPromptVisible || outroPromptVisible) && padInput.is_pressed(hui::Action::north))) {
 				panelInput(padInput);
 			}
 		}
@@ -2291,14 +2713,41 @@ public:
 		const bool backPress = input.is_pressed(hui::Action::back);
 		const bool uiWasHidden = controls.hidden();
 		const bool hideNow = backPress && !uiWasHidden && running;
-		const bool swallow = uiHiddenByPad && !backPress && (input.pressed != 0 || input.nav != hui::Direction::none);
-		if (swallow) {
+		const bool introWake = jfp::wakeIntroControls(introEligible, introTimer.expired(), uiWasHidden,
+			input.is_pressed(hui::Action::confirm));
+		const bool swallow = (uiHiddenByPad || introWake) && !backPress &&
+			(input.pressed != 0 || input.nav != hui::Direction::none);
+		// Settings > Playback: skipped without asking, once a film (whoever goes back to it wants to see it)
+		const bool autoIntro = prefs.intro == 1 && introEligible && !introAutoDone && state == jfp::State::playing;
+		const bool autoOutro = prefs.outro == 1 && outroEligible && !introEligible && !outroAutoDone && state == jfp::State::playing;
+		introAutoDone = introAutoDone || autoIntro;
+		outroAutoDone = outroAutoDone || autoOutro;
+		const bool skipHandled = autoIntro || autoOutro || jfp::skipPromptPressed(introPromptVisible || outroPromptVisible, panelWasOpen, hideNow,
+			input.is_pressed(hui::Action::north) && !menuPick, false);
+		const bool inputActivity = input.pressed != 0 || input.nav != hui::Direction::none ||
+			std::fabs(input.stick_x) > 0.3f || std::fabs(input.stick_y) > 0.3f;
+		const jfp::PlaybackControlWake wake = jfp::playbackControlWake(skipHandled, swallow, inputActivity);
+		if (wake.clearManualHide) {
 			uiHiddenByPad = false;
+		}
+		bool skipToEnd = false;
+		if (skipHandled) {
+			scrubbing = false;
+			jfp::SegmentPrompt &prompt = introPromptVisible || autoIntro ? introPrompt : outroPrompt;
+			skipToEnd = (outroPromptVisible || autoOutro) && !autoIntro && jfp::segmentEndsAtDuration(playbackExtras.outro_end, duration);
+			if (!skipToEnd) {
+				const double target = prompt.skipTarget(duration);
+				if (target > player.position()) {
+					seekFromControls(target, false);
+				} else {
+					seekPreview.reset();
+				}
+				prompt.dismiss();
+			}
 		}
 		controls.style.auto_hide = uiHiddenByPad ? 0.001f : 5.0f;
 		controls.style.hide_paused = uiHiddenByPad;
-		if (input.pressed != 0 || input.nav != hui::Direction::none || std::fabs(input.stick_x) > 0.3f ||
-			std::fabs(input.stick_y) > 0.3f) {
+		if (wake.wake) {
 			controls.wake();
 		}
 		// Stage 20: the mute button right of the volume slider. RIGHT from the volume button reaches it, CROSS mutes or
@@ -2307,7 +2756,7 @@ public:
 			muteFocus = false;
 		}
 		bool muteHandled = false;
-		if (running && !swallow && !hideNow) {
+		if (running && !swallow && !hideNow && !skipHandled) {
 			if (muteFocus) {
 				if (input.is_pressed(hui::Action::confirm)) {
 					controls.toggle_mute(feedback);
@@ -2326,7 +2775,8 @@ public:
 		}
 		hui::InputFrame quiet{};
 		quiet.connected = true;
-		const hui::ui::Event event = controls.handle(swallow || hideNow || muteHandled || muteFocus ? quiet : input, feedback);
+		const hui::ui::Event event = controls.handle(
+			swallow || hideNow || muteHandled || muteFocus || skipHandled ? quiet : input, feedback);
 		if (hideNow) {
 			uiHiddenByPad = true;
 			controls.style.auto_hide = 0.001f;
@@ -2334,7 +2784,19 @@ public:
 		}
 		bool leave = backPress && !hideNow;
 		int pendingNext = -1;
-		if (state == jfp::State::ended && autoNext == 0) {
+		if (skipToEnd) {
+			const jf::Item *playing = itemFor(playingItem);
+			const bool episode = playing && playing->kindRaw == "Episode";
+			if (jfp::finishOutro(episode, !flagFile("/data/jf-no-autoplay"),
+					[this] { return markOutroWatched(); },
+					[this] { jf_gate_next_request(playingItem); })) {
+				autoNext = 1;
+				autoWait = 0.0;
+			} else {
+				leave = true;
+			}
+		}
+		if (!skipToEnd && state == jfp::State::ended && autoNext == 0) {
 			// an episode that has played to its end goes on to the next one, when the series has one
 			const jf::Item *playing = itemFor(playingItem);
 			if (playing && playing->kindRaw == "Episode" && !flagFile("/data/jf-no-autoplay")) {
@@ -2349,6 +2811,10 @@ public:
 			autoWait += static_cast<double>(dt);
 			const int found = jf_gate_next_state();
 			if (leave || found < 0 || autoWait > 12.0) {
+				if (!leave && (found < -1 || autoWait > 12.0)) {
+					wheelNotice = "Could not load the next episode";
+					wheelNoticeClock = 6.0f;
+				}
 				jf_gate_next_cancel();
 				autoNext = 0;
 				leave = true;
@@ -2376,7 +2842,7 @@ public:
 			case hui::ui::MediaCommand::seek:
 			case hui::ui::MediaCommand::rewind:
 			case hui::ui::MediaCommand::forward:
-				player.seek(controls.seek_position());
+				seekFromControls(controls.seek_position());
 				break;
 			case hui::ui::MediaCommand::previous:
 			case hui::ui::MediaCommand::next: {
@@ -2385,7 +2851,10 @@ public:
 				const double now = player.position();
 				double target = back ? now - 10.0 : now + 30.0;
 				const std::vector<jfp::Chapter> chapters = player.chapters();
-				for (size_t i = 0; i < chapters.size(); i++) {
+				if (prefs.steps > 0) {
+					target = std::max(0.0, now + (back ? -1.0 : 1.0) * prefs.steps);
+				}
+				for (size_t i = 0; prefs.steps == 0 && i < chapters.size(); i++) {
 					if (!back && chapters[i].time > now + 1.0) {
 						target = chapters[i].time;
 						break;
@@ -2395,7 +2864,7 @@ public:
 						break;
 					}
 				}
-				player.seek(target);
+				seekFromControls(target);
 				break;
 			}
 			case hui::ui::MediaCommand::volume:
@@ -2406,9 +2875,12 @@ public:
 				break;
 			}
 		}
-		if (running) {
-			if (input.is_pressed(hui::Action::west)) {
+		if (running && !skipToEnd) {
+			const int key = platform_play_pause();
+			if (input.is_pressed(hui::Action::west) || key == 1) {
 				player.setPaused(!player.paused());
+			} else if (key != 0) {
+				player.setPaused(key == 3);
 			}
 			// Stage 19: L1 / R1 make an HDR film darker / brighter, 5% a press, up to 100% brighter; the level is kept
 			if (hdrOn) {
@@ -2440,7 +2912,7 @@ public:
 			// L2 / R2 scrub, faster the harder the trigger is pulled; the film jumps there when it is let go
 			const float pull = input.trigger_r - input.trigger_l;
 			const float level = std::fabs(pull);
-			if (level > 0.08f && player.duration() > 0.0) {
+			if (!skipHandled && level > 0.08f && player.duration() > 0.0) {
 				if (!scrubbing) {
 					scrubbing = true;
 					scrubTarget = player.position();
@@ -2455,7 +2927,8 @@ public:
 				controls.wake();
 			} else if (scrubbing) {
 				scrubbing = false;
-				player.seek(scrubTarget);
+				if (!skipHandled)
+					seekFromControls(scrubTarget);
 			}
 		}
 		controls.set_playing(!player.paused());
@@ -2467,13 +2940,21 @@ public:
 		kit.tick(dt);
 
 		playerList.clear();
-		if (videoW > 0 && !hdrOn) {
+		// The layer's first picture takes a moment to arrive; until then what is left there is the last film's
+		const bool onLayer = layerSince > 0.0 && now_seconds() - layerSince > 0.15;
+		defaultClearColor.float32[3] = onLayer ? 0.0f : 1.0f;
+		if (videoW > 0 && !hdrOn && layerSince == 0.0) {
 			const float w = static_cast<float>(videoW), h = static_cast<float>(videoH);
 			const hui::gfx::Rect rect{ (1920.0f - w) * 0.5f, (1080.0f - h) * 0.5f, w, h };
 			const hui::gfx::Rect uv{ 0.0f, 0.0f, w / VideoSurface::kWidth, h / VideoSurface::kHeight };
 			playerList.image(videoTex, rect, uv, hui::gfx::Color{ 1.0f, 1.0f, 1.0f, 1.0f }, 0.0f);
 		}
 		const float shown = controls.visibility();
+		const bool introDraw = running && prefs.intro != 2 && panel == Panel::none && introPrompt.visible(player.position(), duration) &&
+			introTimer.visible(!controls.hidden() && !uiHiddenByPad);
+		const bool outroDraw = running && prefs.outro != 2 && panel == Panel::none && !introEligible &&
+			outroPrompt.visible(player.position(), duration);
+		const hui::gfx::Rect skipRect = skipPromptRect();
 		if (shown > 0.01f) {
 			drawPlayerScrims(playerList, shown);
 			drawFilmLogo(playerList, shown);
@@ -2482,8 +2963,12 @@ public:
 			drawPlayerHints(playerList, shown);
 		}
 		if (running) {
-			drawSubtitle(playerList, shown);
-			const std::string status = player.subtitleStatus();
+			drawSubtitle(playerList, shown, introDraw || outroDraw ? &skipRect : nullptr);
+			// subtitles still on their way are no news: the Playback panel says so to whoever looks
+			std::string status = player.subtitleStatus();
+			if (status.rfind("Loading", 0) == 0) {
+				status.clear();
+			}
 			const std::string toast = noteClock > 0.0f ? noteText : status;
 			if (!toast.empty()) {
 				const float a = noteClock > 0.0f ? std::min(1.0f, noteClock) : 0.8f;
@@ -2496,6 +2981,19 @@ public:
 				drawTracksPanel(playerList);
 			} else if (panel == Panel::info) {
 				drawInfoPanel(playerList);
+			}
+		}
+		if (introDraw) {
+			drawSkipPrompt(playerList, "SKIP INTRO",
+				introTimer.expired() ? -1.0f : static_cast<float>(introTimer.progress()));
+		} else if (outroDraw) {
+			drawSkipPrompt(playerList, "SKIP OUTRO");
+		}
+		if (running && panel == Panel::none) {
+			if (scrubbing) {
+				drawTrickplayPreview(playerList, scrubTarget);
+			} else if (seekPreview.visible()) {
+				drawTrickplayPreview(playerList, seekPreview.target(), true);
 			}
 		}
 		if (state == jfp::State::opening || state == jfp::State::buffering) {
@@ -2519,6 +3017,7 @@ public:
 		leaving.draw(leavingList, kit.fonts, ps5ui::active_theme());
 		kit.renderer.begin();
 		kit.renderer.draw(playerList);
+		drawRemoteMenu(dt);
 		kit.renderer.draw(leavingList);
 		if (hdrOn) {
 			buildHdrCommandBuffer();
@@ -2557,14 +3056,23 @@ public:
 	}
 
 	// Sign out (1) or switch server (2): everything of the account goes, the worker starts over at the sign-in pages
+	std::string accountWas; // "server|user id" while the chooser is open
 	void changeAccount(int account)
 	{
+		{
+			char now[400];
+			jf_gate_auth_text(5, now, sizeof(now));
+			accountWas = now;
+		}
 		if (device) {
 			vkDeviceWaitIdle(device);
 		}
 		screen.reset();
 		seerr.deactivate();
-		jfseerr::Screen::forgetSession();
+		if (account != 2) { // choosing: see whether it is another account first (the wheel is up)
+			jfseerr::Screen::forgetSession();
+			accountWas.clear();
+		}
 		for (const auto &list : jf::lists()) {
 			for (const auto &item : list->items) {
 				if (item->hasPoster) {
@@ -2590,14 +3098,28 @@ public:
 		::jf::profileName().clear();
 		backdropFor = -1;
 		backdropWant = -1;
-		// Switch server keeps the old server (the chooser has a Back row); only a successful new server replaces it
-		jf_gate_signout(0);
+		// The chooser keeps every sign-in, and Back returns to the server that was in use
+		jf_gate_signout(account == 2 ? 2 : 0);
 		loadingClock = 0.0f;
 		signIn = jfsetup::Screen();
 		if (account == 2) {
 			signIn.chooseServer();
 		}
 		std::cerr << "JFGATE: account changed (" << (account == 2 ? "switch server" : "sign out") << ")" << std::endl;
+	}
+
+	// The pad for this frame; a plain TV remote gets its missing buttons here (port/jf_remote.hpp)
+	hui::InputFrame readInput(float dt)
+	{
+		::jfremote::setActive(platform_remote());
+		return ::jfremote::filter(kit.input(), dt);
+	}
+
+	void drawRemoteMenu(float dt)
+	{
+		remoteList.clear();
+		::jfremote::draw(remoteList, kit.fonts, dt);
+		kit.renderer.draw(remoteList);
 	}
 
 	void render() override
@@ -2618,15 +3140,17 @@ public:
 			renderLoading();
 			return;
 		}
+		platform_keep_awake(playerActive);
 		if (playerActive) {
 			renderPlayer();
 			return;
 		}
 		prepareFrame();
 		const float dt = std::min(frameTimer, 0.05f);
+		wheelNoticeClock = std::max(0.0f, wheelNoticeClock - dt);
 		// A test run ignores the pad: the design shows its entrance and rests
-		hui::InputFrame input = kit.input();
-		if (ps5.frameBudget) {
+		hui::InputFrame input = readInput(dt);
+		if (ps5.frameBudget && !::jfremote::active()) {
 			input = hui::InputFrame{};
 			input.connected = true;
 		}
@@ -2637,6 +3161,10 @@ public:
 		if (::jf::profileRequest()) {
 			::jf::profileRequest() = false;
 			profileMenu.open();
+		}
+		if (::jf::discoverSettings()) {
+			::jf::discoverSettings() = false;
+			profileMenu.openDiscover();
 		}
 		if (profileMenu.is_open()) {
 			// the menu has the pad; the wheel sees nothing
@@ -2713,6 +3241,13 @@ public:
 		frame.reset();
 		frame.glass_texture = kit.renderer.glass_texture();
 		screen->draw(frame);
+		if (wheelNoticeClock > 0.0f) {
+			const float w = kit.fonts.semibold.measure(wheelNotice.c_str(), 24) + 56.0f;
+			frame.overlay.rounded_rect({ 960.0f - w * 0.5f, 215.0f, w, 52.0f }, 26.0f,
+				hui::gfx::Color{ 0.03f, 0.04f, 0.07f, 0.92f });
+			hui::ui::text(frame.overlay, kit.fonts.semibold, wheelNotice.c_str(), 960.0f, 249.0f, 24,
+				hui::gfx::Color{ 1.0f, 0.8f, 0.8f, 1.0f }, hui::gfx::Align::center);
+		}
 		kit.renderer.begin();
 		kit.renderer.backdrop(frame.backdrop);
 		backdropDraw();
@@ -2723,11 +3258,15 @@ public:
 		kit.renderer.draw(frame.overlay);
 		profileList.clear();
 		profileMenu.draw(profileList, kit.fonts);
+		if (profileMenu.is_open()) {
+			::jfremote::forget();
+		}
 		kit.renderer.draw(profileList);
 		brandList.clear();
 		brand.draw(brandList);
 		kit.renderer.draw(brandList);
 		kit.renderer.backdrop(frame.post);
+		drawRemoteMenu(dt);
 		leavingList.clear();
 		leaving.draw(leavingList, kit.fonts, ps5ui::active_theme());
 		kit.renderer.draw(leavingList);

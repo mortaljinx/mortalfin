@@ -23,7 +23,7 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
-#ifdef __ANDROID__
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 #include "VulkanAndroid.h"
 #endif
 #ifdef __OHOS__

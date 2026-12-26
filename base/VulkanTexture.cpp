@@ -31,7 +31,7 @@ namespace vks
 	ktxResult Texture::loadKTXFile(std::string filename, ktxTexture **target)
 	{
 		ktxResult result = KTX_SUCCESS;
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 		AAsset* asset = AAssetManager_open(androidApp->activity->assetManager, filename.c_str(), AASSET_MODE_STREAMING);
 		if (!asset) {
 			vks::tools::exitFatal("Could not load texture from " + filename + "\n\nMake sure the assets submodule has been checked out and is up-to-date.", -1);

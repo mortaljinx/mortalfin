@@ -13,6 +13,7 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -53,17 +54,49 @@ pad_open(void)
    return false;
 }
 
+/* A scripted pad, for tests: JF_PAD_SCRIPT names a file of "first-frame last-frame buttons-in-hex" lines, and JF_REMOTE
+ * makes it a TV remote. */
+static struct pad_reading script_reading;
+static bool scripted;
+
+bool
+platform_remote(void)
+{
+   return getenv("JF_REMOTE") != NULL;
+}
+
 void
 pad_poll(struct pad *pad)
 {
+   static struct { unsigned from, to, buttons; } lines[256];
+   static int count = -1;
+   static unsigned frame;
    memset(pad, 0, sizeof(*pad));
+   if (count < 0) {
+      count = 0;
+      const char *name = getenv("JF_PAD_SCRIPT");
+      FILE *f = name ? fopen(name, "r") : NULL;
+      while (f && count < 256 && fscanf(f, "%u %u %x", &lines[count].from, &lines[count].to, &lines[count].buttons) == 3)
+         count++;
+      if (f)
+         fclose(f);
+      scripted = name != NULL;
+   }
+   uint32_t held = 0;
+   for (int i = 0; i < count; i++)
+      if (frame >= lines[i].from && frame <= lines[i].to)
+         held |= lines[i].buttons;
+   frame++;
+   script_reading = (struct pad_reading){ held, 128, 128, 128, 128, 0, 0, true, (uint64_t)(now_seconds() * 1e6) };
+   pad->pressed = 0;
+   pad->held = held;
 }
 
 int
 pad_readings(const struct pad_reading **readings)
 {
-   *readings = NULL;
-   return 0;
+   *readings = scripted ? &script_reading : NULL;
+   return scripted ? 1 : 0;
 }
 
 void
@@ -139,4 +172,22 @@ audio_set_surround(audio_fill_fn fill8, audio_want_fn want, void *user)
    (void)fill8;
    (void)want;
    (void)user;
+}
+
+int
+platform_play_pause(void)
+{
+   return 0;
+}
+
+void
+platform_keep_awake(bool on)
+{
+   (void)on;
+}
+
+double
+platform_sound_delay(void)
+{
+   return 0.0;
 }

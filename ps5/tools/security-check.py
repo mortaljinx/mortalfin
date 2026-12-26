@@ -28,9 +28,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
-OWN = ("examples/jellyfinwheel/", "ps5/src/", "ps5/tools/", "ps5/CMakeLists.txt", "README", "docs/", ".github/", "CHANGELOG", "VERSION")
-SKIP_OWN = ("examples/jellyfinwheel/kit/", "ps5/src/jf/lib/", "ps5/src/jf/include/")  # code we did not write
-FORBIDDEN_TRACKED = re.compile(r"(^|/)(config\.h|\.env[^/]*|klog[^/]*|test-run\.txt|test-results\.txt|\.release)$|\.(log|elf|bin|pem|key|tgz|zip|pkg|fself)$|^dist/|^build/|(^|/)\.deps/")
+OWN = ("examples/jellyfinwheel/", "ps5/src/", "ps5/tools/", "android/", "ps5/CMakeLists.txt", "README", "docs/", ".github/", "CHANGELOG", "VERSION")
+SKIP_OWN = ("android/licenses/", "examples/jellyfinwheel/kit/", "ps5/src/jf/lib/", "ps5/src/jf/include/")  # code we did not write
+FORBIDDEN_TRACKED = re.compile(r"(^|/)(config\.h|\.env[^/]*|klog[^/]*|test-run\.txt|test-results\.txt|\.release)$|\.(log|elf|bin|pem|key|jks|keystore|p12|apk|tgz|zip|pkg|fself)$|^dist/|^build/|(^|/)\.deps/")
 NEVER_IN_TITLE = ("test-run.txt", "test-results.txt", "screenshots", "klog", ".env", "radv-shader-cache", "config.h")
 PRIVATE_IP = re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 OK_IPS = {"192.168.1.10", "192.168.1.1", "192.168.0.1"}  # the examples the program shows

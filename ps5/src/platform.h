@@ -87,6 +87,16 @@ struct pad_reading {
 int pad_readings(const struct pad_reading **readings);
 int pad_player_readings(int player, const struct pad_reading **readings);
 
+/* The buttons in hand are a plain TV remote's: d-pad, OK (Cross) and Back (Circle), perhaps a menu key (OPTIONS).
+ * Always false on the console. */
+bool platform_remote(void);
+/* A remote's play/pause key since the last call: 1 the other way round, 2 play, 3 pause, 0 nothing. */
+int platform_play_pause(void);
+/* How long after audio_fill_fn a sound is heard, in seconds, where the system can say. */
+double platform_sound_delay(void);
+/* A film is on: no screen saver. */
+void platform_keep_awake(bool on);
+
 /* Rumble: the large and the small motor, 0..1 each; 0, 0 stops it. */
 void pad_vibrate(float large, float small);
 void pad_player_vibrate(int player, float large, float small);

@@ -67,5 +67,9 @@
 #include "jf/jf_gate.h"
 #include "jf_library.hpp"
 #include "jf/jf_player.h"
+#include "jf/jf_playback_features.h" // global namespace: it must not be pulled in from inside sample_jellyfinwheel
 #include "ui/components/media_controls.hpp"
 #include "jf/jf_qr.hpp"
+#if defined(PS5_UI)
+#include "port/jf_remote.hpp"
+#endif

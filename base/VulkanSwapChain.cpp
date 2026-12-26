@@ -9,6 +9,10 @@
 */
 
 #include "VulkanSwapChain.h"
+#if defined(JF_ANDROID)
+#include <vulkan/vulkan_android.h>
+#include "platform_android.h"
+#endif
 
 /** @brief Creates the platform specific surface abstraction of the native platform window used for presentation */	
 #if defined(VK_USE_PLATFORM_WIN32_KHR)
@@ -95,6 +99,10 @@ void VulkanSwapChain::initSurface(screen_context_t screen_context, screen_window
 	surfaceCreateInfo.connection = connection;
 	surfaceCreateInfo.window = window;
 	err = vkCreateXcbSurfaceKHR(instance, &surfaceCreateInfo, nullptr, &surface);
+#elif defined(JF_ANDROID)
+	const VkAndroidSurfaceCreateInfoKHR surfaceCreateInfo{ .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = android_window() };
+	const auto createSurface = (PFN_vkCreateAndroidSurfaceKHR)vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR");
+	err = createSurface ? createSurface(instance, &surfaceCreateInfo, nullptr, &surface) : VK_ERROR_EXTENSION_NOT_PRESENT;
 #elif defined(VK_USE_PLATFORM_HEADLESS_EXT)
 	VkHeadlessSurfaceCreateInfoEXT surfaceCreateInfo = {};
 	surfaceCreateInfo.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
@@ -279,6 +287,9 @@ void VulkanSwapChain::create(uint32_t& width, uint32_t& height, bool vsync, bool
 	VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	// Simply select the first composite alpha format available
 	std::vector<VkCompositeAlphaFlagBitsKHR> compositeAlphaFlags = {
+#if defined(JF_ANDROID)
+		VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, // the window's own: see-through where a film is behind it
+#endif
 		VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
 		VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
 		VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,

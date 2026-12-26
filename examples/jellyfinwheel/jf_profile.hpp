@@ -1,5 +1,4 @@
-// The profile menu: opened from the profile picture at the end of the tabs.
-// Settings (Playback, Seerr, About), Switch server, Sign out. Needs kit.hpp and jf_gate.h before it.
+// Settings: opened from the profile picture at the end of the tabs. The account, then a page for each subject. Needs kit.hpp and jf_gate.h before it.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -8,6 +7,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "jf_style.hpp"
 
 namespace jfprofile {
 
@@ -96,6 +97,42 @@ inline int languageIndex(const std::string &code)
 	return 0;
 }
 
+// Settings > Appearance, for the wheel and the player
+inline void loadLook()
+{
+	::jf::Look &l = ::jf::look();
+	l.critics = readText("/data/jf-show-critics") != "0";
+	l.viewers = readText("/data/jf-show-viewers") != "0";
+	l.qr = readText("/data/jf-show-qr") != "0";
+}
+
+// What the player asks when a film starts
+struct PlayPrefs {
+	int intro{ 0 }, outro{ 0 }; // 0 a button, 1 by itself, 2 nothing
+	int steps{ 0 };             // the buttons beside play: 0 chapters, else seconds
+	int resumeBack{ 0 };        // seconds to go back when a film is resumed
+	bool matchColour{ true };   // the play button takes the logo's colour
+	int subColour{ 0 };         // 0 white, 1 yellow, 2 grey, 3 cyan
+	bool subBox{ false };
+};
+inline int skipMode(const char *path)
+{
+	const std::string t = readText(path);
+	return t == "auto" ? 1 : t == "off" ? 2 : 0;
+}
+inline PlayPrefs playPrefs()
+{
+	PlayPrefs p;
+	p.intro = skipMode("/data/jf-skip-intro");
+	p.outro = skipMode("/data/jf-skip-outro");
+	p.steps = std::max(0, std::min(120, std::atoi(readText("/data/jf-skip-steps").c_str())));
+	p.resumeBack = std::max(0, std::min(120, std::atoi(readText("/data/jf-resume-back").c_str())));
+	p.matchColour = readText("/data/jf-play-match") != "0";
+	p.subColour = std::max(0, std::min(3, std::atoi(readText("/data/jf-sub-colour").c_str())));
+	p.subBox = readText("/data/jf-sub-box") == "1";
+	return p;
+}
+
 class Menu
 {
   public:
@@ -106,14 +143,28 @@ class Menu
 	void open()
 	{
 		open_ = true;
-		page_ = 0;
-		sel_ = 0;
+		cat_ = account;
+		row_ = 0;
+		inRows_ = false;
+		scroll_ = 0.0f;
 		char buf[128];
 		jf_gate_auth_text(2, buf, sizeof(buf));
 		name_ = buf;
 		jf_gate_auth_text(1, buf, sizeof(buf));
 		server_ = buf;
 		load();
+		sure_ = -1;
+	}
+	// Back from the Seerr sign-in: at the row it was opened from
+	void openDiscover()
+	{
+		open();
+		cat_ = discover;
+		inRows_ = true;
+		const std::vector<Row> list = rows(cat_);
+		for (size_t i = 0; i < list.size(); i++) {
+			row_ = list[i].id == asked_ ? static_cast<int>(i) : row_;
+		}
 	}
 
 	// Returns a Result when the person chose something that changes the account
@@ -121,49 +172,63 @@ class Menu
 	int update(const hui::InputFrame &in, float dt, Feedback &fb)
 	{
 		clock_ += dt;
-		fade_ += ((open_ ? 1.0f : 0.0f) - fade_) * std::min(1.0f, dt * 14.0f);
+		fade_ = jfstyle::ease(fade_, open_ ? 1.0f : 0.0f, 14.0f, dt);
+		scroll_ = jfstyle::ease(scroll_, scrollTo_, 16.0f, dt);
 		if (!open_) {
 			return none;
 		}
-		if (page_ == 1) {
-			settings(in, fb);
-			return none;
+		if (in.nav != hui::Direction::none || in.is_pressed(hui::Action::back)) {
+			sure_ = -1;
 		}
-		const int count = 4;
 		if (in.is_pressed(hui::Action::back)) {
 			fb.play(hui::audio::Cue::back);
-			open_ = false;
+			if (inRows_) {
+				inRows_ = false;
+			} else {
+				open_ = false;
+			}
 			return none;
 		}
-		if (in.nav == hui::Direction::up) {
-			sel_ = (sel_ + count - 1) % count;
-			fb.play(hui::audio::Cue::focus);
-		} else if (in.nav == hui::Direction::down) {
-			sel_ = (sel_ + 1) % count;
-			fb.play(hui::audio::Cue::focus);
-		}
-		if (!in.is_pressed(hui::Action::confirm)) {
+		const int step = in.nav == hui::Direction::right ? 1 : in.nav == hui::Direction::left ? -1 : 0;
+		const int turn = in.nav == hui::Direction::down ? 1 : in.nav == hui::Direction::up ? -1 : 0;
+		const bool press = in.is_pressed(hui::Action::confirm);
+		if (!inRows_) {
+			if (turn != 0) {
+				cat_ = wrap(cat_ + turn, catCount);
+				row_ = 0;
+				scroll_ = scrollTo_ = 0.0f;
+				fb.play(hui::audio::Cue::focus);
+			} else if ((press || step > 0) && cat_ != about) {
+				inRows_ = true;
+				row_ = 0;
+				fb.play(hui::audio::Cue::open);
+			}
 			return none;
 		}
-		fb.play(hui::audio::Cue::open);
-		switch (sel_) {
-		case 0:
-			page_ = 1;
-			cat_ = 0;
-			row_ = 0;
+		const std::vector<Row> list = rows(cat_);
+		const int count = static_cast<int>(list.size());
+		if (turn != 0) {
+			row_ = wrap(row_ + turn, count);
+			fb.play(hui::audio::Cue::focus);
+			return none;
+		}
+		row_ = std::min(row_, count - 1);
+		const Row &r = list[static_cast<size_t>(row_)];
+		if (step < 0 && r.kind != 1) {
 			inRows_ = false;
-			load();
-			return none;
-		case 1:
-			open_ = false;
-			return switchServer;
-		case 2:
-			open_ = false;
-			return signOut;
-		default:
-			open_ = false;
+			fb.play(hui::audio::Cue::back);
 			return none;
 		}
+		if ((!press && step == 0) || r.kind == 0 || (r.kind == 2 && !press)) {
+			return none;
+		}
+		if ((r.id == leave || r.id == seerrForget) && sure_ != r.id) {
+			sure_ = r.id;
+			fb.play(hui::audio::Cue::focus);
+			return none;
+		}
+		sure_ = -1;
+		return change(r.id, step != 0 ? step : 1, press, fb);
 	}
 
 	void draw(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts) const
@@ -174,55 +239,133 @@ class Menu
 		if (fade_ < 0.01f) {
 			return;
 		}
-		list.push_opacity(std::min(1.0f, fade_ * 1.4f));
-		list.rounded_rect(Rect{ 0, 0, 1920, 1080 }, 0.0f, Color{ 0.01f, 0.012f, 0.03f, 0.72f });
 		const Color white{ 1, 1, 1, 1 };
-		if (page_ == 1) {
-			drawSettings(list, fonts);
-			list.pop_opacity();
-			return;
+		list.push_opacity(std::min(1.0f, fade_ * 1.3f));
+		jfstyle::backdrop(list, clock_, 1.0f);
+		const float in = (1.0f - fade_) * 50.0f;
+
+		// ---- who, and the subjects ----
+		const float lx = 130.0f - in, lw = 420.0f;
+		const float r = 38.0f, fx = lx + r, fy = 178.0f;
+		if (::jf::profileTexture()) {
+			const float aspect = std::max(0.1f, ::jf::profileAspect());
+			const Rect uv = aspect >= 1.0f ? Rect{ 0.0f, (1.0f - 1.0f / aspect) * 0.5f, 1.0f, 1.0f / aspect } : Rect{ (1.0f - aspect) * 0.5f, 0.0f, aspect, 1.0f };
+			list.image(::jf::profileTexture(), Rect{ fx - r, fy - r, 2.0f * r, 2.0f * r }, uv, white, r);
+		} else {
+			jfstyle::initial(list, fonts, name_, fx, fy, r, &jfstyle::purple); // as at the end of the tabs
 		}
-		const Rect panel{ 560.0f, 200.0f + (1.0f - fade_) * 40.0f, 800.0f, 660.0f };
-		list.shadow(Rect{ panel.x, panel.y + 18.0f, panel.w, panel.h }, 34.0f, 54.0f, Color{ 0, 0, 0, 0.55f });
-		list.rounded_rect(panel, 34.0f, Color{ 0.035f, 0.04f, 0.075f, 0.97f });
-		list.bordered_rect(panel, 34.0f, Color{ 0, 0, 0, 0 }, 1.5f, Color{ 1, 1, 1, 0.2f });
-		hui::ui::text(list, fonts.display, name_.empty() ? "Profile" : name_.c_str(), panel.x + 48.0f, panel.y + 86.0f, 52, white);
-		if (!server_.empty()) {
-			hui::ui::text(list, fonts.regular, server_.c_str(), panel.x + 48.0f, panel.y + 128.0f, 26, white.with_alpha(0.55f));
-		}
-		const char *const labels[4] = { "Settings", "Switch server", "Sign out", "Close" };
-		float y = panel.y + 170.0f;
-		for (int i = 0; i < 4; i++) {
-			const Rect box{ panel.x + 40.0f, y, panel.w - 80.0f, 84.0f };
-			const bool on = i == sel_;
-			pill(list, box, on, Color{ 0.04f, 0.05f, 0.09f, 1.0f });
-			hui::ui::text(list, fonts.semibold, labels[i], box.x + 36.0f, box.y + 55.0f, 34,
-				on ? Color{ 0.04f, 0.05f, 0.09f, 1.0f } : Color{ 1, 1, 1, 0.85f });
-			if (i == 0) {
-				hui::ui::text(list, fonts.regular, ">", box.x + box.w - 36.0f, box.y + 54.0f, 30,
-					on ? Color{ 0.04f, 0.05f, 0.09f, 0.7f } : Color{ 1, 1, 1, 0.6f }, Align::right);
+		const std::string who(fonts.semibold.font->fit(name_.empty() ? "Profile" : name_.c_str(), 32, lw - 100.0f));
+		hui::ui::text(list, fonts.semibold, who.c_str(), lx + 96.0f, server_.empty() ? 189.0f : 174.0f, 32, white);
+		const std::string where(fonts.regular.font->fit(server_.c_str(), 22, lw - 100.0f));
+		hui::ui::text(list, fonts.regular, where.c_str(), lx + 96.0f, 205.0f, 22, white.with_alpha(0.5f));
+		float y = 280.0f;
+		for (int i = 0; i < catCount; i++) {
+			const Rect box{ lx - 8.0f, y, lw, 72.0f };
+			const bool here = i == cat_, focused = here && !inRows_;
+			if (focused) {
+				jfstyle::card(list, box, 24.0f, true);
+			} else if (here) {
+				list.rounded_rect(box, 24.0f, white.with_alpha(0.12f));
 			}
-			y += 98.0f;
+			hui::ui::text(list, fonts.semibold, catName(i), box.x + 32.0f, box.y + 47.0f, 31, focused ? jfstyle::ink : white.with_alpha(here ? 1.0f : 0.62f));
+			y += 82.0f;
 		}
+
+		// ---- the page ----
+		const float rx = 650.0f + in, rw = 1140.0f;
+		hui::ui::text(list, fonts.display, catName(cat_), rx + 4.0f, 196.0f, 58, white);
+		hui::ui::text(list, fonts.regular, catAbout(cat_), rx + 4.0f, 240.0f, 25, white.with_alpha(0.52f));
+		if (cat_ == about) {
+			drawAbout(list, fonts, rx + 4.0f, 280.0f, rw);
+		} else {
+			constexpr float top = 282.0f, bottom = 990.0f, rowH = 98.0f, pitch = 108.0f;
+			const std::vector<Row> all = rows(cat_);
+			const float full = pitch * static_cast<float>(all.size()) - (pitch - rowH), room = bottom - top;
+			scrollTo_ = full <= room || !inRows_ ? 0.0f : std::clamp(pitch * static_cast<float>(row_) + rowH * 0.5f - room * 0.5f, 0.0f, full - room);
+			list.push_clip(Rect{ rx - 50.0f, top - 24.0f, rw + 100.0f, room + 40.0f });
+			for (int i = 0; i < static_cast<int>(all.size()); i++) {
+				const Row &row = all[static_cast<size_t>(i)];
+				const Rect box{ rx, top + pitch * static_cast<float>(i) - scroll_, rw, rowH };
+				if (box.y > bottom + 20.0f || box.y + rowH < top - 24.0f) {
+					continue;
+				}
+				const bool on = inRows_ && i == row_;
+				jfstyle::card(list, box, 26.0f, on);
+				const Color text = on ? jfstyle::ink : white;
+				const float cy = box.y + rowH * 0.5f, right = box.x + rw - 34.0f;
+				float used = 0.0f;
+				if (row.toggle >= 0) {
+					const Rect sw{ right - 74.0f, cy - 20.0f, 74.0f, 40.0f };
+					const bool yes = row.toggle == 1;
+					list.rounded_rect(sw, 20.0f, yes ? jfstyle::purple : text.with_alpha(on ? 0.22f : 0.16f));
+					list.circle(yes ? sw.x + sw.w - 20.0f : sw.x + 20.0f, cy, 15.0f, white);
+					used = 74.0f;
+				} else if (!row.value.empty()) {
+					const std::string value(fonts.semibold.font->fit(row.value.c_str(), 27, rw * 0.42f));
+					const float vw = fonts.semibold.measure(value.c_str(), 27);
+					const float pad = row.kind == 1 && on ? 34.0f : 0.0f;
+					hui::ui::text(list, fonts.semibold, value.c_str(), right - pad, cy + 9.5f, 27, text.with_alpha(on ? 0.9f : 0.75f), Align::right);
+					if (pad > 0.0f) {
+						list.triangle(Rect{ right - 15.0f, cy - 8.0f, 16.0f, 16.0f }, jfstyle::purple, 0.0f, 1.5707963f);
+						list.triangle(Rect{ right - pad - vw - 34.0f, cy - 8.0f, 16.0f, 16.0f }, jfstyle::purple, 0.0f, -1.5707963f);
+					}
+					used = vw + 2.0f * pad;
+				} else if (row.kind == 2) {
+					hui::ui::text(list, fonts.regular, ">", right, cy + 10.0f, 29, text.with_alpha(0.5f), Align::right);
+					used = 24.0f;
+				}
+				hui::ui::text(list, fonts.semibold, row.label.c_str(), box.x + 34.0f, row.hint.empty() ? cy + 10.0f : cy - 5.0f, 30, text);
+				const std::string hint(fonts.regular.font->fit(row.hint.c_str(), 22, rw - 68.0f - used - 40.0f));
+				hui::ui::text(list, fonts.regular, hint.c_str(), box.x + 34.0f, cy + 28.0f, 22, text.with_alpha(0.56f));
+			}
+			list.pop_clip();
+		}
+		const char *keys = !::jfremote::active() ? (inRows_ ? "Left / Right change      Circle back" : "Cross open      Circle close")
+			: inRows_ ? "Left / Right  change      Back  to the list" : "OK  open      Back  close";
+		hui::ui::text(list, fonts.regular, keys, rx + rw, 1040.0f, 23, white.with_alpha(0.45f), Align::right);
 		list.pop_opacity();
 	}
 
   private:
+	enum Cat { account, playback, sound, subtitles, appearance, discover, about, catCount };
+	static const char *catName(int c)
+	{
+		static const char *const names[catCount] = { "Account", "Playback", "Sound", "Subtitles", "Appearance", "Discover", "About" };
+		return names[c];
+	}
+	static const char *catAbout(int c)
+	{
+		static const char *const words[catCount] = { "Who is signed in, and where", "How films and episodes play", "What reaches your TV or soundbar",
+			"Which subtitles show, and how they look", "What is on the screen", "Browse and request through Seerr", "" };
+		return words[c];
+	}
+	enum Id { switchTo, leave, nextEpisode, intro, outro, steps, resumeBack, hdr, convert, quality, output, delay, langAudio, subMode, langSub, subSize, subColour,
+		subBox, critics, viewers, qr, matchColour, seerrOn, seerrAddress, seerrAccount, seerrForget };
 	struct Row {
+		int id{ 0 };
 		std::string label, value, hint;
-		int kind{ 0 }; // 0 shows a fact, 1 changes with left / right (or cross), 2 does something on cross
+		int kind{ 0 };    // 0 shows a fact, 1 changes with left / right (or OK), 2 does something on OK
+		int toggle{ -1 }; // 0 or 1: a switch in place of the value
 	};
 
 	bool open_{ false };
-	float fade_{ 0.0f }, clock_{ 0.0f };
-	int page_{ 0 }, sel_{ 0 };
+	float fade_{ 0.0f }, clock_{ 0.0f }, scroll_{ 0.0f };
+	mutable float scrollTo_{ 0.0f };
 	int cat_{ 0 }, row_{ 0 };
 	bool inRows_{ false };
-	// playback
 	int audio_{ 0 }, delay_{ 0 }, langAudio_{ 0 }, subMode_{ 0 }, langSub_{ 0 }, subSize_{ 1 }, hdr_{ 0 };
 	bool autoNext_{ true }, seerr_{ false };
+	int convert_{ 0 }, quality_{ 0 };
+	static constexpr int qualityCount = 9;
+	static constexpr int qualities[qualityCount] = { 0, 80, 60, 40, 25, 15, 10, 6, 3 }; // megabits a second, 0: as the file is
+	static constexpr int stepCount = 5, backCount = 5;
+	static constexpr int stepList[stepCount] = { 0, 10, 15, 30, 60 };
+	static constexpr int backList[backCount] = { 0, 5, 10, 20, 30 };
+	PlayPrefs play_;
 	std::string name_, server_, seerrAddress_;
 	bool seerrSession_{ false };
+	int sure_{ -1 };  // this row was pressed once: what it does cannot be undone, so it takes a second press
+	int asked_{ -1 }; // the Seerr row that opened the sign-in
 
 	void load()
 	{
@@ -238,248 +381,209 @@ class Menu
 		autoNext_ = !fileExists("/data/jf-no-autoplay");
 		const int gain = std::atoi(readText("/data/jf-hdr-gain").c_str());
 		hdr_ = gain >= 100 ? std::min(20, (gain - 100 + 2) / 5) : 0;
+		const std::string cv = readText("/data/jf-convert");
+		convert_ = cv == "always" ? 1 : cv == "off" ? 2 : 0;
+		const int most = std::atoi(readText("/data/jf-quality").c_str());
+		quality_ = 0;
+		for (int i = 0; i < qualityCount; i++) {
+			quality_ = qualities[i] == most ? i : quality_;
+		}
+		play_ = playPrefs();
+		loadLook();
 		seerr_ = seerrEnabled();
 		seerrAddress_ = readText("/data/jf-seerr");
 		seerrSession_ = !readText("/data/jf-seerr-cookie").empty();
 	}
 
 	static int wrap(int value, int count) { return ((value % count) + count) % count; }
+	// The next of a list of numbers after the one in use
+	static int turned(const int *list, int count, int now, int by)
+	{
+		int at = 0;
+		for (int i = 0; i < count; i++) {
+			at = list[i] == now ? i : at;
+		}
+		return list[wrap(at + by, count)];
+	}
 
 	std::vector<Row> rows(int cat) const
 	{
 		static const char *const modes[3] = { "Auto", "Bitstream", "PCM" };
 		static const char *const subModes[3] = { "Off", "Auto", "On" };
 		static const char *const sizes[3] = { "Small", "Medium", "Large" };
+		static const char *const colours[4] = { "White", "Yellow", "Grey", "Cyan" };
+		static const char *const skips[3] = { "Show a button", "Skip by itself", "Off" };
 		int n = 0;
 		const Language *lang = languages(&n);
 		std::vector<Row> out;
-		if (cat == 0) {
-			out.push_back({ "Sound output", modes[audio_], "Auto sends Dolby and DTS to the soundbar when it lists the format.", 1 });
-			out.push_back({ "Soundbar delay", std::to_string(delay_) + " ms", "How late the soundbar plays sound. Raise it until voices match lips.", 1 });
-			out.push_back({ "Audio language", lang[langAudio_].name, "The sound track a film starts with. Auto uses the file's own pick.", 1 });
-			out.push_back({ "Subtitles", subModes[subMode_],
-				"Off shows none. Auto shows them when the sound is not in your subtitle language. On always shows them.", 1 });
-			out.push_back({ "Subtitle language", lang[langSub_].name, "The language subtitles are picked in when Subtitles is Auto or On.", 1 });
-			out.push_back({ "Subtitle size", sizes[subSize_], "How big the words are. On a wide film they sit in the black bar.", 1 });
-			out.push_back({ "Next episode automatically", autoNext_ ? "On" : "Off", "An episode that ends goes on to the next one.", 1 });
-			out.push_back({ "HDR brightness", hdr_ == 0 ? std::string("As mastered") : "+" + std::to_string(hdr_ * 5) + "%",
-				"Where HDR films start. L1 / R1 change it while a film plays.", 1 });
-		} else if (cat == 1) {
-			out.push_back({ "Seerr (Discover tab)", seerr_ ? "On" : "Off", "On adds a Discover tab for browsing and requesting through Seerr.", 1 });
-			out.push_back({ "Address", seerrAddress_.empty() ? std::string("Not set") : seerrAddress_,
-				"Press Cross to type a new address; you will be asked for your password after it.", 2 });
-			out.push_back({ "Account", seerrSession_ ? "Signed in" : "Not signed in",
-				"Seerr uses your Jellyfin account. Press Cross to sign in again with your password.", 2 });
-			out.push_back({ "Disconnect", "", "Forgets the Seerr sign-in on this console.", 2 });
+		switch (cat) {
+		case account:
+			out.push_back({ switchTo, "Switch server or user", "", "Your other servers, a search of the network, or a new address. Back returns here.", 2 });
+			out.push_back({ leave, "Sign out", sure_ == leave ? "Sure?" : "", sure_ == leave ? ::jfremote::words("Press Cross again to sign out.") : "Forgets this sign-in on this device.", 2 });
+			break;
+		case playback:
+			out.push_back({ nextEpisode, "Next episode automatically", "", "An episode that ends goes on to the next one.", 1, autoNext_ ? 1 : 0 });
+			out.push_back({ intro, "Intros", skips[play_.intro], "For shows where your server knows where the intro is.", 1 });
+			out.push_back({ outro, "End credits", skips[play_.outro], "Skipping an episode's credits goes on to the next one.", 1 });
+			out.push_back({ steps, "Buttons beside play", play_.steps == 0 ? std::string("Chapters") : std::to_string(play_.steps) + " seconds",
+				"Jump by chapter, or by a number of seconds.", 1 });
+			out.push_back({ resumeBack, "Go back a little on resume", play_.resumeBack == 0 ? std::string("Off") : std::to_string(play_.resumeBack) + " seconds",
+				"Picks a film up just before where you left it.", 1 });
+			{
+				static const char *const convertModes[3] = { "Auto", "Always", "Off" };
+				out.push_back({ convert, "Server conversion", convertModes[convert_], "Auto: your server converts only what this device cannot play.", 1 });
+				out.push_back({ quality, "Streaming quality", quality_ == 0 ? std::string("Original") : std::to_string(qualities[quality_]) + " Mbps",
+					convert_ == 2 ? "Has no effect while Server conversion is Off." : "Films above this are converted down to it, for slow connections.", 1 });
+			}
+			out.push_back({ hdr, "HDR brightness", hdr_ == 0 ? std::string("As mastered") : "+" + std::to_string(hdr_ * 5) + "%",
+				::jfremote::words("Where HDR films start. L1 / R1 change it while a film plays."), 1 });
+			break;
+		case sound:
+			out.push_back({ output, "Sound output", modes[audio_], "Auto sends Dolby and DTS untouched when your soundbar takes them.", 1 });
+			out.push_back({ delay, "Soundbar delay", std::to_string(delay_) + " ms", "Raise it if voices come after the lips move.", 1 });
+			out.push_back({ langAudio, "Audio language", lang[langAudio_].name, "The sound track a film starts with. Auto uses the file's own pick.", 1 });
+			break;
+		case subtitles:
+			out.push_back({ subMode, "Subtitles", subModes[subMode_], "Auto shows them when the sound is in another language.", 1 });
+			out.push_back({ langSub, "Subtitle language", lang[langSub_].name, "The language they are picked in.", 1 });
+			out.push_back({ subSize, "Size", sizes[subSize_], "On a wide film they sit in the black bar.", 1 });
+			out.push_back({ subColour, "Colour", colours[play_.subColour], "Blu-ray and DVD picture subtitles keep their own.", 1 });
+			out.push_back({ subBox, "Dark box behind the words", "", "Easier to read over a bright picture.", 1, play_.subBox ? 1 : 0 });
+			break;
+		case appearance:
+			out.push_back({ critics, "Critic scores", "", "The Rotten Tomatoes percentage.", 1, ::jf::look().critics ? 1 : 0 });
+			out.push_back({ viewers, "Viewer ratings", "", "The stars, and marks out of ten.", 1, ::jf::look().viewers ? 1 : 0 });
+			out.push_back({ matchColour, "Play button matches the film", "", "Takes its colour from the logo of what is playing.", 1, play_.matchColour ? 1 : 0 });
+			out.push_back({ qr, "Code to scan", "", "The square in the corner that opens a title's page on your phone.", 1, ::jf::look().qr ? 1 : 0 });
+			break;
+		case discover:
+			out.push_back({ seerrOn, "Discover tab", "", "Browse and request films and shows through Seerr.", 1, seerr_ ? 1 : 0 });
+			out.push_back({ seerrAddress, "Seerr address", seerrAddress_.empty() ? std::string("Not set") : seerrAddress_, "Your password is asked for after a new address. Back changes nothing.", 2 });
+			out.push_back({ seerrAccount, "Seerr account", seerrSession_ ? "Signed in" : "Not signed in", seerrSession_ ? "Signs in again. Back keeps the sign-in you have." : "Seerr uses your Jellyfin account.", 2 });
+			out.push_back({ seerrForget, "Disconnect", sure_ == seerrForget ? "Sure?" : "", sure_ == seerrForget ? ::jfremote::words("Press Cross again to disconnect.") : "Forgets the Seerr sign-in on this device.", 2 });
+			break;
+		default: break;
 		}
 		return out;
 	}
 
 	template <class Feedback>
-	void settings(const hui::InputFrame &in, Feedback &fb)
+	int change(int id, int by, bool press, Feedback &fb)
 	{
-		if (in.is_pressed(hui::Action::back)) {
-			fb.play(hui::audio::Cue::back);
-			if (inRows_) {
-				inRows_ = false;
-			} else {
-				page_ = 0;
-				sel_ = 0;
-			}
-			return;
-		}
-		const int step = in.nav == hui::Direction::right ? 1 : in.nav == hui::Direction::left ? -1 : 0;
-		const bool press = in.is_pressed(hui::Action::confirm);
-		if (!inRows_) {
-			if (in.nav == hui::Direction::up) {
-				cat_ = wrap(cat_ - 1, 3);
-				fb.play(hui::audio::Cue::focus);
-			} else if (in.nav == hui::Direction::down) {
-				cat_ = wrap(cat_ + 1, 3);
-				fb.play(hui::audio::Cue::focus);
-			} else if ((press || step > 0) && cat_ < 2) {
-				inRows_ = true;
-				row_ = 0;
-				fb.play(hui::audio::Cue::open);
-			}
-			return;
-		}
-		const std::vector<Row> list = rows(cat_);
-		const int count = static_cast<int>(list.size());
-		if (in.nav == hui::Direction::up) {
-			row_ = wrap(row_ - 1, count);
-			fb.play(hui::audio::Cue::focus);
-			return;
-		}
-		if (in.nav == hui::Direction::down) {
-			row_ = wrap(row_ + 1, count);
-			fb.play(hui::audio::Cue::focus);
-			return;
-		}
-		const Row &r = list[static_cast<size_t>(row_)];
-		if (step < 0 && r.kind != 1) {
-			inRows_ = false;
-			fb.play(hui::audio::Cue::back);
-			return;
-		}
-		if (!press && step == 0) {
-			return;
-		}
-		const int by = step != 0 ? step : 1;
+		static const char *const skipWords[3] = { "button", "auto", "off" };
 		int n = 0;
 		const Language *lang = languages(&n);
-		if (cat_ == 0) {
-			switch (row_) {
-			case 0:
-				audio_ = wrap(audio_ + by, 3);
-				writeText("/data/jf-audio-mode", audio_ == 0 ? "auto" : audio_ == 1 ? "bitstream" : "pcm");
-				break;
-			case 1:
-				if (step == 0) {
-					return;
-				}
-				delay_ = std::max(0, std::min(500, delay_ + 10 * step));
-				writeText("/data/jf-audio-delay", std::to_string(delay_));
-				fb.play(hui::audio::Cue::tick);
-				return;
-			case 2:
-				langAudio_ = wrap(langAudio_ + by, n);
-				writeText("/data/jf-lang-audio", lang[langAudio_].code);
-				break;
-			case 3:
-				subMode_ = wrap(subMode_ + by, 3);
-				writeText("/data/jf-sub-mode", subMode_ == 0 ? "off" : subMode_ == 1 ? "auto" : "on");
-				break;
-			case 4:
-				langSub_ = wrap(langSub_ + by, n);
-				writeText("/data/jf-lang-sub", lang[langSub_].code);
-				break;
-			case 5:
-				subSize_ = wrap(subSize_ + by, 3);
-				writeText("/data/jf-sub-size", subSize_ == 0 ? "s" : subSize_ == 1 ? "m" : "l");
-				break;
-			case 6:
-				autoNext_ = !autoNext_;
-				if (autoNext_) {
-					std::remove("/data/jf-no-autoplay");
-				} else {
-					writeText("/data/jf-no-autoplay", "1");
-				}
-				break;
-			case 7: {
-				hdr_ = step != 0 ? std::max(0, std::min(20, hdr_ + step)) : (hdr_ + 1) % 21;
-				writeText("/data/jf-hdr-gain", std::to_string(100 + 5 * hdr_));
-				fb.play(hui::audio::Cue::tick);
-				return;
+		auto flip = [&](bool &value, const char *path) {
+			value = !value;
+			writeText(path, value ? "1" : "0");
+		};
+		hui::audio::Cue cue = hui::audio::Cue::tab;
+		switch (id) {
+		case switchTo:
+			open_ = false;
+			fb.play(hui::audio::Cue::open);
+			return switchServer;
+		case leave:
+			open_ = false;
+			fb.play(hui::audio::Cue::open);
+			return signOut;
+		case nextEpisode:
+			autoNext_ = !autoNext_;
+			if (autoNext_) {
+				std::remove("/data/jf-no-autoplay");
+			} else {
+				writeText("/data/jf-no-autoplay", "1");
 			}
-			}
-			fb.play(hui::audio::Cue::tab);
-			return;
-		}
-		// Seerr
-		switch (row_) {
-		case 0:
+			break;
+		case intro:
+			play_.intro = wrap(play_.intro + by, 3);
+			writeText("/data/jf-skip-intro", skipWords[play_.intro]);
+			break;
+		case outro:
+			play_.outro = wrap(play_.outro + by, 3);
+			writeText("/data/jf-skip-outro", skipWords[play_.outro]);
+			break;
+		case steps:
+			play_.steps = turned(stepList, stepCount, play_.steps, by);
+			writeText("/data/jf-skip-steps", std::to_string(play_.steps));
+			break;
+		case resumeBack:
+			play_.resumeBack = turned(backList, backCount, play_.resumeBack, by);
+			writeText("/data/jf-resume-back", std::to_string(play_.resumeBack));
+			break;
+		case hdr:
+			hdr_ = !press ? std::max(0, std::min(20, hdr_ + by)) : (hdr_ + 1) % 21;
+			writeText("/data/jf-hdr-gain", std::to_string(100 + 5 * hdr_));
+			cue = hui::audio::Cue::tick;
+			break;
+		case convert:
+			convert_ = wrap(convert_ + by, 3);
+			writeText("/data/jf-convert", convert_ == 0 ? "auto" : convert_ == 1 ? "always" : "off");
+			break;
+		case quality:
+			quality_ = wrap(quality_ + by, qualityCount);
+			writeText("/data/jf-quality", std::to_string(qualities[quality_]));
+			break;
+		case output:
+			audio_ = wrap(audio_ + by, 3);
+			writeText("/data/jf-audio-mode", audio_ == 0 ? "auto" : audio_ == 1 ? "bitstream" : "pcm");
+			break;
+		case delay:
+			delay_ = std::max(0, std::min(500, delay_ + 10 * by));
+			writeText("/data/jf-audio-delay", std::to_string(delay_));
+			cue = hui::audio::Cue::tick;
+			break;
+		case langAudio:
+			langAudio_ = wrap(langAudio_ + by, n);
+			writeText("/data/jf-lang-audio", lang[langAudio_].code);
+			break;
+		case subMode:
+			subMode_ = wrap(subMode_ + by, 3);
+			writeText("/data/jf-sub-mode", subMode_ == 0 ? "off" : subMode_ == 1 ? "auto" : "on");
+			break;
+		case langSub:
+			langSub_ = wrap(langSub_ + by, n);
+			writeText("/data/jf-lang-sub", lang[langSub_].code);
+			break;
+		case subSize:
+			subSize_ = wrap(subSize_ + by, 3);
+			writeText("/data/jf-sub-size", subSize_ == 0 ? "s" : subSize_ == 1 ? "m" : "l");
+			break;
+		case subColour:
+			play_.subColour = wrap(play_.subColour + by, 4);
+			writeText("/data/jf-sub-colour", std::to_string(play_.subColour));
+			break;
+		case subBox: flip(play_.subBox, "/data/jf-sub-box"); break;
+		case critics: flip(::jf::look().critics, "/data/jf-show-critics"); break;
+		case viewers: flip(::jf::look().viewers, "/data/jf-show-viewers"); break;
+		case qr: flip(::jf::look().qr, "/data/jf-show-qr"); break;
+		case matchColour: flip(play_.matchColour, "/data/jf-play-match"); break;
+		case seerrOn:
 			seerr_ = !seerr_;
 			setSeerrEnabled(seerr_);
-			fb.play(hui::audio::Cue::tab);
 			break;
-		case 1:
-		case 2:
-			if (!press) {
-				return;
-			}
+		case seerrAddress:
+		case seerrAccount:
 			if (!seerr_) {
 				seerr_ = true;
 				setSeerrEnabled(true);
 			}
 			::jf::discoverEnabled() = true;
-			::jf::discoverGo() = row_ == 1 ? 1 : 2; // the Discover tab opens at the address or the password
+			asked_ = id;
+			::jf::discoverGo() = id == seerrAddress ? 1 : 2; // the Discover tab opens at the address or the password
 			open_ = false;
-			fb.play(hui::audio::Cue::open);
+			cue = hui::audio::Cue::open;
 			break;
-		case 3:
-			if (!press) {
-				return;
-			}
+		case seerrForget:
 			writeText("/data/jf-seerr-cookie", "");
 			::jf::discoverGo() = 3;
 			seerrSession_ = false;
-			fb.play(hui::audio::Cue::back);
+			cue = hui::audio::Cue::back;
 			break;
+		default: return none;
 		}
-	}
-
-	static void pill(hui::gfx::DrawList &list, const hui::gfx::Rect &box, bool on, const hui::gfx::Color &)
-	{
-		using hui::gfx::Color;
-		const float round = box.h * 0.5f;
-		if (on) {
-			list.glow(box, round, 20.0f, Color{ 0.67f, 0.36f, 0.76f, 0.30f });
-			list.rounded_rect(box, round, Color{ 1, 1, 1, 0.96f });
-		} else {
-			list.rounded_rect(box, round, Color{ 1, 1, 1, 0.08f });
-			list.gradient_rect(box, round, Color{ 1, 1, 1, 0.10f }, Color{ 1, 1, 1, 0.0f });
-			list.bordered_rect(box, round, Color{ 0, 0, 0, 0 }, 1.5f, Color{ 1, 1, 1, 0.16f });
-		}
-	}
-
-	void drawSettings(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts) const
-	{
-		using hui::gfx::Align;
-		using hui::gfx::Color;
-		using hui::gfx::Rect;
-		const Color white{ 1, 1, 1, 1 };
-		const Color ink{ 0.04f, 0.05f, 0.09f, 1.0f };
-		const Rect panel{ 260.0f, 90.0f + (1.0f - fade_) * 40.0f, 1400.0f, 900.0f };
-		list.shadow(Rect{ panel.x, panel.y + 22.0f, panel.w, panel.h }, 40.0f, 60.0f, Color{ 0, 0, 0, 0.5f });
-		list.rounded_rect(panel, 40.0f, Color{ 0.035f, 0.04f, 0.075f, 0.97f });
-		list.bordered_rect(panel, 40.0f, Color{ 0, 0, 0, 0 }, 1.5f, Color{ 1, 1, 1, 0.2f });
-		hui::ui::text(list, fonts.display, "Settings", panel.x + 56.0f, panel.y + 92.0f, 56, white);
-		// the categories
-		static const char *const cats[3] = { "Playback", "Seerr", "About" };
-		float cy = panel.y + 150.0f;
-		for (int i = 0; i < 3; i++) {
-			const Rect box{ panel.x + 40.0f, cy, 330.0f, 76.0f };
-			const bool here = i == cat_;
-			const bool focused = here && !inRows_;
-			if (here && inRows_) {
-				// the category the rows belong to, with the pad elsewhere
-				list.rounded_rect(box, box.h * 0.5f, Color{ 1, 1, 1, 0.18f });
-				list.bordered_rect(box, box.h * 0.5f, Color{ 0, 0, 0, 0 }, 1.5f, Color{ 1, 1, 1, 0.4f });
-			} else {
-				pill(list, box, focused, ink);
-			}
-			hui::ui::text(list, fonts.semibold, cats[i], box.x + 36.0f, box.y + 50.0f, 32,
-				focused ? ink : Color{ 1, 1, 1, here ? 1.0f : 0.8f });
-			cy += 92.0f;
-		}
-		const float rx = panel.x + 420.0f, rw = panel.w - 420.0f - 40.0f;
-		if (cat_ == 2) {
-			drawAbout(list, fonts, rx, panel.y + 130.0f, rw);
-			hui::ui::text(list, fonts.regular, "Circle: back", panel.x + panel.w * 0.5f, panel.y + panel.h - 34.0f, 22,
-				white.with_alpha(0.45f), Align::center);
-			return;
-		}
-		const std::vector<Row> list2 = rows(cat_);
-		float y = panel.y + 120.0f;
-		const float rowH = 72.0f, pitch = list2.size() > 6 ? 80.0f : 92.0f;
-		for (int i = 0; i < static_cast<int>(list2.size()); i++) {
-			const Row &r = list2[static_cast<size_t>(i)];
-			const Rect box{ rx, y, rw, rowH };
-			const bool on = inRows_ && i == row_;
-			pill(list, box, on, ink);
-			hui::ui::text(list, fonts.semibold, r.label.c_str(), box.x + 34.0f, box.y + 48.0f, 31, on ? ink : Color{ 1, 1, 1, 0.88f });
-			if (!r.value.empty()) {
-				const std::string value(fonts.regular.font->fit(r.value.c_str(), 29, rw * 0.5f));
-				const std::string shown = r.kind == 1 && on ? "<  " + value + "  >" : value;
-				hui::ui::text(list, fonts.regular, shown.c_str(), box.x + box.w - 34.0f, box.y + 47.0f, 29,
-					on ? Color{ 0.04f, 0.05f, 0.09f, 0.8f } : Color{ 1, 1, 1, 0.62f }, Align::right);
-			}
-			y += pitch;
-		}
-		const char *hint = inRows_ ? list2[static_cast<size_t>(row_)].hint.c_str() : "Cross or Right: open    Circle: back";
-		hui::ui::text(list, fonts.regular, hint, panel.x + panel.w * 0.5f + 190.0f, panel.y + panel.h - 34.0f, 22,
-			white.with_alpha(0.5f), Align::center);
+		fb.play(cue);
+		return none;
 	}
 
 	void drawAbout(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts, float x, float y, float w) const
@@ -492,15 +596,27 @@ class Menu
 		std::snprintf(line, sizeof(line), "Version %s    built %s %s", version(), __DATE__, __TIME__);
 		hui::ui::text(list, fonts.regular, line, x, y + 90.0f, 28, white.with_alpha(0.7f));
 		hui::ui::text(list, fonts.semibold, "SOFTWARE UPDATES", x, y + 160.0f, 16, white.with_alpha(0.5f), Align::left, 3.0f);
-		hui::ui::text(list, fonts.regular, "Updates arrive as a new build from your computer (build, then deploy).", x, y + 196.0f, 26,
+		hui::ui::text(list, fonts.regular, 
+#ifdef JF_ANDROID
+			"New versions are installed over this one. Your settings and sign-ins stay."
+#else
+			"Updates arrive as a new build from your computer (build, then deploy)."
+#endif
+			, x, y + 196.0f, 26,
 			white.with_alpha(0.85f));
+#ifndef JF_ANDROID
 		hui::ui::text(list, fonts.regular, "Close the app on the console first, then deploy.", x, y + 232.0f, 26, white.with_alpha(0.6f));
+#endif
 		hui::ui::text(list, fonts.semibold, "CREDITS", x, y + 304.0f, 16, white.with_alpha(0.5f), Align::left, 3.0f);
 		static const char *const credits[] = {
 			"Jellyfin: the media server this app talks to (jellyfin.org)",
 			"Seerr: requests and discovery (the Discover tab)",
 			"FFmpeg and dav1d: video and sound decoding",
+#ifdef JF_ANDROID
+			"Vulkan: drawing",
+#else
 			"Vulkan and the PS5 payload SDK: drawing and running on the console",
+#endif
 			"hui: the interface kit behind the wheel, the buttons and the glass",
 			"stb_image, json-c: pictures and data",
 		};

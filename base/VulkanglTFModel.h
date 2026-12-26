@@ -41,7 +41,7 @@
 #ifdef  __OHOS__
 #include <rawfile/raw_file_manager.h>
 #endif
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 #include <android/asset_manager.h>
 #endif
 

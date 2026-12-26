@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A tester release in one go:
+# The console half of a release in one go (the Android app: android/sign.sh):
 #
 #   ps5/tools/release.sh
 #
@@ -30,4 +30,4 @@ python3 ps5/tools/security-check.py --zip "$zip"
 python3 ps5/tools/catalog-record.py "$version" "$@"
 echo
 echo "Ready: $zip"
-echo "Next: docs/RELEASING.md (tag $version, GitHub release, then the Homebrew Store pull request)"
+echo "Next: android/sign.sh with the unsigned app, then docs/RELEASING.md (tag $version, GitHub release, then the Homebrew Store pull request)"

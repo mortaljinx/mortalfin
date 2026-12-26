@@ -9,6 +9,7 @@
 #include <cmath>
 #include <algorithm>
 #include "jf_qr.hpp"
+#include "jf_style.hpp"
 
 namespace jfsetup {
 
@@ -36,7 +37,7 @@ class Screen
 		if (!started_ && state != 0) {
 			started_ = true;
 			page_ = state == 2 && !chooseOnStart_ ? Page::signin : Page::servers;
-			choosing_ = chooseOnStart_ && state == 2;
+			choosing_ = chooseOnStart_;
 			chooseOnStart_ = false;
 			if (page_ == Page::servers) {
 				jf_gate_auth_discover();
@@ -92,40 +93,49 @@ class Screen
 		using hui::gfx::Rect;
 		using hui::gfx::Align;
 		const Color white{ 1, 1, 1, 1 };
-		list.rounded_rect(Rect{ 0, 0, 1920, 1080 }, 0.0f, Color{ 0.02f, 0.025f, 0.05f, 0.88f });
-		hui::ui::text(list, fonts.display, "Mortalfin", 960.0f, 150.0f, 64, white, Align::center);
+		jfstyle::backdrop(list, clock_, 1.0f);
 		if (!started_) {
-			hui::ui::text(list, fonts.regular, "Connecting ...", 960.0f, 540.0f, 40, white.with_alpha(0.7f), Align::center);
+			hui::ui::text(list, fonts.display, "Connecting ...", 960.0f, 560.0f, 48, white.with_alpha(0.55f + 0.3f * std::sin(clock_ * 3.0f)), Align::center);
 			return;
 		}
-		const char *heading = page_ == Page::servers ? "Choose your Jellyfin server"
-			: page_ == Page::quick ? "Quick Connect" : "Who is watching?";
-		if (keyboardOpen_) {
-			heading = purpose_ == Purpose::address ? "Server address" : purpose_ == Purpose::user ? "User name" : "Password";
+		if (keyboardOpen_ && !busy_ && !waiting_) {
+			const std::string who = purpose_ == Purpose::password && !user_.empty() ? "Password for " + user_ : std::string();
+			const char *heading = purpose_ == Purpose::address ? "Server address" : purpose_ == Purpose::user ? "User name" : who.empty() ? "Password" : who.c_str();
+			hui::ui::text(list, fonts.display, heading, 960.0f, 190.0f, 60, white, Align::center);
+			const char *under = purpose_ == Purpose::address ? "An address like 192.168.1.10:8096, or a name like https://films.example.com" : serverName_.c_str();
+			hui::ui::text(list, fonts.regular, under, 960.0f, 244.0f, 26, white.with_alpha(0.55f), Align::center);
+			drawKeyboard(list, fonts);
+			return;
 		}
-		hui::ui::text(list, fonts.semibold, heading, 960.0f, 230.0f, 44, white.with_alpha(0.92f), Align::center);
-		if (page_ == Page::signin && !keyboardOpen_ && !serverName_.empty()) {
-			hui::ui::text(list, fonts.regular, serverName_.c_str(), 960.0f, 275.0f, 28, white.with_alpha(0.55f), Align::center);
+		// The left side says where you are; the right side is what there is to choose
+		const float lx = 150.0f, lw = 600.0f;
+		hui::ui::text(list, fonts.semibold, "MORTALFIN", lx + 3.0f, 372.0f, 20, jfstyle::ember, Align::left, 6.0f);
+		const char *heading = page_ == Page::servers ? "Choose a server" : page_ == Page::quick ? "Quick Connect" : "Who is watching?";
+		hui::ui::text(list, fonts.display, heading, lx, 452.0f, 68, white);
+		std::string about;
+		if (page_ == Page::servers) {
+			about = "Pick a server you have used before, one found on your network, or type its address.";
+		} else if (page_ == Page::quick) {
+			about = "Sign in without typing a password: approve this TV from a phone or computer.";
+		} else {
+			about = serverName_.empty() ? std::string("Choose who you are on this server.") : "Signing in to " + serverName_ + ".";
 		}
-		if (!message_.empty()) {
-			hui::ui::text(list, fonts.regular, message_.c_str(), 960.0f, 320.0f, 30, Color{ 1.0f, 0.55f, 0.5f, 1.0f }, Align::center);
+		float y = jfstyle::paragraph(list, fonts.regular, about, lx, 512.0f, 29, lw, 42.0f, white.with_alpha(0.62f));
+		if (!message_.empty() && !busy_ && !waiting_) {
+			y = jfstyle::paragraph(list, fonts.semibold, message_, lx, y + 26.0f, 27, lw, 38.0f, Color{ 1.0f, 0.56f, 0.50f, 1.0f });
 		}
-		if (!keyboardOpen_ && (certOff_ || (plain_ && page_ == Page::signin))) {
-			const Color amber{ 1.0f, 0.78f, 0.35f, 0.9f };
-			if (certOff_) {
-				hui::ui::text(list, fonts.regular, "Certificate check is OFF (/data/jf-tls-insecure): https servers are not verified.", 960.0f, 1010.0f, 24, amber, Align::center);
-			}
-			if (plain_ && page_ == Page::signin) {
-				hui::ui::text(list, fonts.regular, "This server is not encrypted (http): a password is sent as plain text. Quick Connect or https is safer.", 960.0f, certOff_ ? 1044.0f : 1020.0f, 24, amber, Align::center);
-			}
+		const Color amber{ 1.0f, 0.78f, 0.35f, 0.85f };
+		if (certOff_) {
+			y = jfstyle::paragraph(list, fonts.regular, "Certificate check is OFF (/data/jf-tls-insecure): https servers are not verified.", lx, y + 26.0f, 22, lw, 32.0f, amber);
+		}
+		if (plain_ && page_ == Page::signin) {
+			jfstyle::paragraph(list, fonts.regular, "This server does not use encryption (http). That is normal at home; away from home, Quick Connect or https is safer.", lx, y + 26.0f, 22, lw, 32.0f, amber);
 		}
 		if (busy_ || waiting_) {
-			const float a = 0.55f + 0.35f * std::sin(clock_ * 3.0f);
-			hui::ui::text(list, fonts.display, "One moment ...", 960.0f, 600.0f, 48, white.with_alpha(a), Align::center);
-			return;
-		}
-		if (keyboardOpen_) {
-			drawKeyboard(list, fonts);
+			for (int i = 0; i < 3; i++) {
+				const float a = 0.5f + 0.5f * std::sin(clock_ * 5.0f - static_cast<float>(i) * 0.9f);
+				list.circle(1280.0f + 44.0f * static_cast<float>(i), 540.0f, 11.0f, white.with_alpha(0.2f + 0.7f * a));
+			}
 			return;
 		}
 		if (page_ == Page::quick) {
@@ -138,9 +148,12 @@ class Screen
   private:
 	struct Item {
 		std::string label, detail;
-		int kind{ 0 }; // servers: 1 found server, 2 type an address; sign-in: 1 profile, 2 other user, 3 quick connect, 4 change server
-		std::string host;
+		int kind{ 0 }; // servers: 1 found server, 2 type an address, 3 back, 5 used before, 6 search; sign-in: 1 profile, 2 other user, 3 quick connect, 4 change server
+		std::string host; // for a server used before: as it is typed
 		int port{ 8096 };
+		jfstyle::Icon icon{ jfstyle::Icon::none };
+		std::string section, tag, userId;
+		bool current{ false };
 	};
 
 	Page page_{ Page::servers };
@@ -150,6 +163,7 @@ class Screen
 	float clock_{ 0.0f }, refreshIn_{ 0.0f };
 	std::vector<Item> items_;
 	int sel_{ 0 };
+	mutable float scroll_{ 0.0f };
 	std::string message_, serverName_, quickCode_, quickUrl_;
 	mutable std::string qrText_;
 	mutable jfqr::Code qrCode_;
@@ -198,60 +212,116 @@ class Screen
 
 	void rebuildMenu()
 	{
+		using jfstyle::Icon;
+		// What was chosen stays chosen when servers are found above it
+		const bool had = sel_ < static_cast<int>(items_.size());
+		const Item before = had ? items_[static_cast<size_t>(sel_)] : Item();
 		items_.clear();
 		if (page_ == Page::servers) {
+			std::vector<std::string> known;
+			JfGateKept k;
+			const int kept = jf_gate_auth_kept(-1, nullptr);
+			for (int i = 0; i < kept; i++) {
+				jf_gate_auth_kept(i, &k);
+				Item it;
+				it.label = k.name[0] ? k.name : k.server;
+				it.detail = (k.user[0] ? std::string(k.user) + "  \xC2\xB7  " : std::string()) + k.server;
+				it.kind = 5;
+				it.host = k.server;
+				it.userId = k.user_id;
+				it.icon = Icon::server;
+				it.section = "YOUR SERVERS";
+				it.current = k.current != 0;
+				it.tag = k.current ? "In use" : k.signed_in ? "Signed in" : "";
+				items_.push_back(it);
+				known.push_back(k.server);
+			}
 			char name[128], host[64];
 			int port = 8096;
-			const int count = jf_gate_auth_found(0, name, sizeof(name), host, sizeof(host), &port);
-			for (int i = 0; i < count && i < 6; i++) {
+			const int count = jf_gate_auth_found(-1, name, sizeof(name), host, sizeof(host), &port);
+			for (int i = 0; i < count && i < 12; i++) {
 				jf_gate_auth_found(i, name, sizeof(name), host, sizeof(host), &port);
 				Item it;
 				it.label = name[0] ? name : host;
 				it.detail = std::string(host) + ":" + std::to_string(port);
+				if (std::find(known.begin(), known.end(), it.detail) != known.end()) {
+					continue;
+				}
 				it.kind = 1;
 				it.host = host;
 				it.port = port;
+				it.icon = Icon::server;
+				it.section = "FOUND ON YOUR NETWORK";
 				items_.push_back(it);
 			}
+			Item look;
+			look.label = "Search the network";
+			look.kind = 6;
+			look.icon = Icon::search;
+			look.section = "ADD A SERVER";
+			items_.push_back(look);
 			Item typed;
 			typed.label = "Type the address";
-			typed.detail = "for example 192.168.1.10:8096";
+			typed.detail = "For a server away from home, or one the search misses";
 			typed.kind = 2;
+			typed.icon = Icon::type;
+			typed.section = "ADD A SERVER";
 			items_.push_back(typed);
-			if (jf_gate_auth_state() == 2) {
-				Item stay;
-				stay.label = "Back";
-				stay.detail = serverName_.empty() ? "keep the server you had" : "keep " + serverName_;
-				stay.kind = 3;
-				items_.push_back(stay);
-			}
 		} else if (page_ == Page::signin) {
 			char name[128];
-			const int count = jf_gate_auth_users(0, name, sizeof(name));
+			const int count = jf_gate_auth_users(-1, name, sizeof(name));
 			for (int i = 0; i < count; i++) {
 				jf_gate_auth_users(i, name, sizeof(name));
 				Item it;
 				it.label = name;
 				it.kind = 1;
+				it.section = "PEOPLE";
 				items_.push_back(it);
+			}
+			if (jf_gate_auth_quick_available() == 1) {
+				Item quick;
+				quick.label = "Quick Connect";
+				quick.detail = "Approve from your phone, with no password to type";
+				quick.kind = 3;
+				quick.icon = Icon::code;
+				quick.section = "OTHER WAYS";
+				items_.push_back(quick);
 			}
 			Item other;
 			other.label = count > 0 ? "Another user" : "User name and password";
 			other.kind = 2;
+			other.icon = Icon::person;
+			other.section = "OTHER WAYS";
 			items_.push_back(other);
-			if (jf_gate_auth_quick_available() == 1) {
-				Item quick;
-				quick.label = "Quick Connect";
-				quick.detail = "approve from another device";
-				quick.kind = 3;
-				items_.push_back(quick);
-			}
 			Item back;
 			back.label = "Change server";
 			back.kind = 4;
+			back.icon = Icon::server;
+			back.section = "OTHER WAYS";
 			items_.push_back(back);
 		}
-		sel_ = std::min(sel_, std::max(0, static_cast<int>(items_.size()) - 1));
+		if (had) {
+			for (size_t i = 0; i < items_.size(); i++) {
+				const Item &it = items_[i];
+				if (it.kind == before.kind && it.host == before.host && it.userId == before.userId && it.label == before.label) {
+					sel_ = static_cast<int>(i);
+				}
+			}
+		}
+		sel_ = std::clamp(sel_, 0, std::max(0, static_cast<int>(items_.size()) - 1));
+	}
+
+	// The server chooser, from anywhere
+	void toServers()
+	{
+		page_ = Page::servers;
+		choosing_ = true;
+		message_.clear();
+		items_.clear();
+		sel_ = 0;
+		foundCount_ = 0;
+		jf_gate_auth_discover();
+		rebuildMenu();
 	}
 
 	template <class Feedback>
@@ -268,8 +338,21 @@ class Screen
 			jf_gate_auth_discover(); // Square: look again
 			fb.play(hui::audio::Cue::tab);
 		}
-		if (page_ == Page::servers && choosing_ && in.is_pressed(hui::Action::back)) {
+		if (page_ == Page::servers && in.is_pressed(hui::Action::north) && !items_.empty() && items_[static_cast<size_t>(sel_)].kind == 5 &&
+			!items_[static_cast<size_t>(sel_)].current) {
+			const Item gone = items_[static_cast<size_t>(sel_)]; // Triangle: take it off the list
+			jf_gate_auth_forget_kept(gone.host.c_str(), gone.userId.c_str());
+			fb.play(hui::audio::Cue::back);
+			rebuildMenu();
+			return;
+		}
+		if (page_ == Page::servers && in.is_pressed(hui::Action::back)) {
 			leaveChooser(fb);
+			return;
+		}
+		if (page_ == Page::signin && in.is_pressed(hui::Action::back)) {
+			fb.play(hui::audio::Cue::back);
+			toServers();
 			return;
 		}
 		if (!in.is_pressed(hui::Action::confirm) || items_.empty()) {
@@ -279,11 +362,18 @@ class Screen
 		fb.play(hui::audio::Cue::open);
 		message_.clear();
 		if (page_ == Page::servers) {
-			if (it.kind == 3) {
-				leaveChooser(fb);
+			if (it.kind == 6) {
+				jf_gate_auth_discover();
+				return;
+			}
+			if (it.kind == 5) {
+				waiting_ = true;
+				choosing_ = true;
+				jf_gate_auth_use_kept(it.host.c_str(), it.userId.c_str());
 				return;
 			}
 			if (it.kind == 1) {
+				choosing_ = true;
 				address_ = it.host + ":" + std::to_string(it.port);
 				waiting_ = true;
 				jf_gate_auth_server(it.host.c_str(), it.port);
@@ -305,21 +395,31 @@ class Screen
 			jf_gate_auth_quick_start();
 			break;
 		case 4:
-			page_ = Page::servers;
-			choosing_ = true;
-			message_.clear();
-			sel_ = 0;
-			jf_gate_auth_discover();
-			foundCount_ = 0;
-			rebuildMenu();
+			toServers();
 			break;
 		}
 	}
 
-	// Back to the sign-in page of the server that is already set
+	// Back from the chooser: to the server that was in use, still signed in; else to the sign-in page of the one that is set
 	template <class Feedback>
 	void leaveChooser(Feedback &fb)
 	{
+		JfGateKept k;
+		const int kept = jf_gate_auth_kept(-1, nullptr);
+		for (int i = 0; i < kept; i++) {
+			jf_gate_auth_kept(i, &k);
+			if (k.current) {
+				fb.play(hui::audio::Cue::back);
+				waiting_ = true;
+				message_.clear();
+				jf_gate_auth_use_kept(k.server, k.user_id);
+				return;
+			}
+		}
+		if (jf_gate_auth_state() != 2) {
+			fb.play(hui::audio::Cue::error);
+			return;
+		}
 		fb.play(hui::audio::Cue::back);
 		choosing_ = false;
 		message_.clear();
@@ -531,25 +631,74 @@ class Screen
 	{
 		using hui::gfx::Color;
 		using hui::gfx::Rect;
-		using hui::gfx::Align;
-		float y = 380.0f;
-		for (int i = 0; i < static_cast<int>(items_.size()); i++) {
-			const Item &it = items_[static_cast<size_t>(i)];
-			const Rect box{ 560.0f, y, 800.0f, 84.0f };
-			const bool on = i == sel_;
-			list.bordered_rect(box, 20.0f, on ? Color{ 0.30f, 0.34f, 0.62f, 0.95f } : Color{ 1, 1, 1, 0.06f }, on ? 2.5f : 1.0f,
-				Color{ 1, 1, 1, on ? 0.85f : 0.14f });
-			hui::ui::text(list, fonts.semibold, it.label.c_str(), box.x + 36.0f, box.y + (it.detail.empty() ? 55.0f : 40.0f), 36,
-				Color{ 1, 1, 1, on ? 1.0f : 0.8f });
-			if (!it.detail.empty()) {
-				hui::ui::text(list, fonts.regular, it.detail.c_str(), box.x + 36.0f, box.y + 70.0f, 24, Color{ 1, 1, 1, 0.55f });
+		const Color white{ 1, 1, 1, 1 };
+		constexpr float x = 890.0f, w = 880.0f, rowH = 96.0f, pitch = 108.0f, head = 58.0f, top = 130.0f, bottom = 950.0f;
+		// where each stands, with the headings between
+		std::vector<float> at(items_.size());
+		float h = 0.0f;
+		for (size_t i = 0; i < items_.size(); i++) {
+			if (i == 0 || items_[i].section != items_[i - 1].section) {
+				h += i == 0 ? head - 20.0f : head;
 			}
-			y += 98.0f;
+			at[i] = h;
+			h += pitch;
 		}
+		const float room = bottom - top;
+		float want = h < room ? -(room - h) * 0.5f : 0.0f; // a short list stands in the middle
+		if (h > room && !items_.empty()) {
+			want = std::clamp(at[static_cast<size_t>(sel_)] + rowH * 0.5f - room * 0.5f, 0.0f, h - room);
+		}
+		scroll_ += (want - scroll_) * (std::fabs(want - scroll_) > 600.0f ? 1.0f : 0.2f);
+		list.push_clip(Rect{ x - 60.0f, top - 20.0f, w + 120.0f, room + 40.0f });
+		for (size_t i = 0; i < items_.size(); i++) {
+			const Item &it = items_[i];
+			const float y = top + at[i] - scroll_;
+			if (i == 0 || it.section != items_[i - 1].section) {
+				hui::ui::text(list, fonts.semibold, it.section.c_str(), x + 6.0f, y - 18.0f, 17, white.with_alpha(0.45f), hui::gfx::Align::left, 3.5f);
+			}
+			const Rect box{ x, y, w, rowH };
+			const bool on = static_cast<int>(i) == sel_;
+			jfstyle::card(list, box, 26.0f, on);
+			const Color text = on ? jfstyle::ink : white;
+			const float cx = box.x + 62.0f, cy = box.y + rowH * 0.5f;
+			if (it.icon == jfstyle::Icon::none) {
+				jfstyle::initial(list, fonts, it.label, cx, cy, 29.0f);
+			} else {
+				list.circle(cx, cy, 29.0f, text.with_alpha(on ? 0.08f : 0.07f));
+				jfstyle::icon(list, it.icon, cx, cy, text.with_alpha(0.85f));
+			}
+			std::string detail = it.detail;
+			if (it.kind == 6) {
+				detail = searching_ == 1 ? "Looking ..." : foundCount_ > 0 ? "Look again" : searching_ == 2 ? "None found. Is it on, and on this network?" : "Finds Jellyfin servers at home";
+				if (searching_ == 1) {
+					const float turn = clock_ * 5.0f;
+					list.arc(box.x + w - 50.0f, cy, 14.0f, 3.5f, turn, 4.2f, text.with_alpha(0.7f));
+				}
+			}
+			const float tw = w - 120.0f - (it.tag.empty() ? 40.0f : 190.0f);
+			const std::string label(fonts.semibold.font->fit(it.label.c_str(), 33, tw));
+			hui::ui::text(list, fonts.semibold, label.c_str(), box.x + 116.0f, detail.empty() ? cy + 11.0f : cy - 2.0f, 33, text);
+			if (!detail.empty()) {
+				const std::string small(fonts.regular.font->fit(detail.c_str(), 23, tw));
+				hui::ui::text(list, fonts.regular, small.c_str(), box.x + 116.0f, cy + 30.0f, 23, text.with_alpha(0.58f));
+			}
+			if (!it.tag.empty()) {
+				jfstyle::chip(list, fonts, it.tag.c_str(), box.x + w - 28.0f, cy, it.current ? jfstyle::green : jfstyle::purple, on);
+			}
+		}
+		list.pop_clip();
 		if (page_ == Page::servers) {
-			const char *line = searching_ == 1 ? "Looking for servers on your network ..."
-				: choosing_ ? "Square: search again    Circle: back" : "Square: search again";
-			hui::ui::text(list, fonts.regular, line, 960.0f, y + 40.0f, 28, Color{ 1, 1, 1, 0.55f }, Align::center);
+			::jfremote::offer("Search again", hui::Action::west);
+			const bool canForget = !items_.empty() && items_[static_cast<size_t>(sel_)].kind == 5 && !items_[static_cast<size_t>(sel_)].current;
+			if (canForget) {
+				::jfremote::offer("Forget this server", hui::Action::north);
+			}
+			const char *line = ::jfremote::active() ? (canForget ? "OK  choose      Hold OK  more      Back  return" : "OK  choose      Back  return")
+				: canForget ? "Cross choose      Square search      Triangle forget      Circle back" : "Cross choose      Square search      Circle back";
+			hui::ui::text(list, fonts.regular, line, 1770.0f, 1026.0f, 23, white.with_alpha(0.45f), hui::gfx::Align::right);
+		} else {
+			hui::ui::text(list, fonts.regular, ::jfremote::active() ? "OK  choose      Back  servers" : "Cross choose      Circle servers", 1770.0f, 1026.0f, 23,
+				white.with_alpha(0.45f), hui::gfx::Align::right);
 		}
 	}
 
@@ -593,35 +742,30 @@ class Screen
 	{
 		using hui::gfx::Color;
 		using hui::gfx::Align;
+		const Color white{ 1, 1, 1, 1 };
+		const float x = 890.0f, w = 880.0f, cx = x + w * 0.5f;
 		if (quickState_ == 1 && !quickCode_.empty()) {
-			std::string spaced;
-			for (size_t i = 0; i < quickCode_.size(); i++) {
-				spaced += quickCode_[i];
-				if (i + 1 < quickCode_.size()) {
-					spaced += ' ';
-				}
+			// the code, a card to each digit
+			const float n = static_cast<float>(quickCode_.size()), gap = 14.0f, dw = std::min(120.0f, (w - gap * (n - 1.0f)) / n);
+			float at = cx - (dw * n + gap * (n - 1.0f)) * 0.5f;
+			for (const char c : quickCode_) {
+				const hui::gfx::Rect box{ at, 210.0f, dw, 150.0f };
+				jfstyle::card(list, box, 24.0f, false, 1.8f);
+				const char digit[2] = { c, 0 };
+				hui::ui::text(list, fonts.display, digit, box.cx(), box.y + 106.0f, 88, white, Align::center);
+				at += dw + gap;
 			}
-			const float cx = quickUrl_.empty() ? 960.0f : 700.0f; // the code, and beside it the QR for the phone
-			hui::ui::text(list, fonts.display, spaced.c_str(), cx, 560.0f, quickUrl_.empty() ? 150 : 120, Color{ 1, 1, 1, 1 }, Align::center);
-			hui::ui::text(list, fonts.regular, "On a phone or computer signed in to Jellyfin:", cx, 680.0f, 30,
-				Color{ 1, 1, 1, 0.75f }, Align::center);
-			hui::ui::text(list, fonts.regular, "open your profile > Quick Connect and type this code.", cx, 724.0f, 30,
-				Color{ 1, 1, 1, 0.75f }, Align::center);
+			hui::ui::text(list, fonts.regular, "On a phone or computer signed in to Jellyfin, open your", cx, 424.0f, 28, white.with_alpha(0.75f), Align::center);
+			hui::ui::text(list, fonts.regular, "profile > Quick Connect and type this code.", cx, 464.0f, 28, white.with_alpha(0.75f), Align::center);
 			if (!quickUrl_.empty()) {
-				drawQr(list, hui::gfx::Rect{ 1170.0f, 400.0f, 320.0f, 320.0f }, quickUrl_);
-				hui::ui::text(list, fonts.regular, "Or scan this to open Quick Connect", 1330.0f, 770.0f, 26, Color{ 1, 1, 1, 0.75f },
-					Align::center);
-				hui::ui::text(list, fonts.regular, "on your phone, then type the code.", 1330.0f, 804.0f, 26, Color{ 1, 1, 1, 0.75f },
-					Align::center);
+				drawQr(list, hui::gfx::Rect{ cx - 150.0f, 530.0f, 300.0f, 300.0f }, quickUrl_);
+				hui::ui::text(list, fonts.regular, "Or scan this to open that page on your phone.", cx, 884.0f, 26, white.with_alpha(0.6f), Align::center);
 			}
-		} else if (quickState_ == -1) {
-			hui::ui::text(list, fonts.regular, "That did not work. Press Circle to go back.", 960.0f, 560.0f, 36,
-				Color{ 1, 1, 1, 0.75f }, Align::center);
 		} else {
-			hui::ui::text(list, fonts.regular, "Asking the server for a code ...", 960.0f, 560.0f, 36, Color{ 1, 1, 1, 0.75f },
-				Align::center);
+			hui::ui::text(list, fonts.regular, quickState_ == -1 ? ::jfremote::words("That did not work. Press Circle to go back.") : "Asking the server for a code ...",
+				cx, 540.0f, 34, white.with_alpha(0.75f), Align::center);
 		}
-		hui::ui::text(list, fonts.regular, "Circle: back", 960.0f, 960.0f, 26, Color{ 1, 1, 1, 0.5f }, Align::center);
+		hui::ui::text(list, fonts.regular, ::jfremote::words("Circle: back"), 1770.0f, 1026.0f, 23, white.with_alpha(0.45f), Align::right);
 	}
 
 	void drawKeyboard(hui::gfx::DrawList &list, const hui::ui::Fonts &fonts) const
@@ -630,8 +774,8 @@ class Screen
 		using hui::gfx::Rect;
 		using hui::gfx::Align;
 		// the text so far
-		const Rect field{ 440.0f, 350.0f, 1040.0f, 84.0f };
-		list.bordered_rect(field, 18.0f, Color{ 1, 1, 1, 0.07f }, 1.5f, Color{ 1, 1, 1, 0.3f });
+		const Rect field{ 444.0f, 318.0f, 1032.0f, 88.0f };
+		list.bordered_rect(field, 26.0f, Color{ 1, 1, 1, 0.07f }, 2.0f, jfstyle::purple.with_alpha(0.9f));
 		std::string shown = text_;
 		if (!showText_) {
 			shown.assign(text_.size(), '*');
@@ -639,10 +783,10 @@ class Screen
 		if (shown.size() > 34) {
 			shown = shown.substr(shown.size() - 34);
 		}
-		hui::ui::text(list, fonts.semibold, shown.c_str(), field.x + 32.0f, field.y + 58.0f, 42, Color{ 1, 1, 1, 1 });
+		hui::ui::text(list, fonts.semibold, shown.c_str(), field.x + 32.0f, field.y + 59.0f, 42, Color{ 1, 1, 1, 1 });
 		const float width = shown.empty() ? 0.0f : fonts.semibold.measure(shown.c_str(), 42);
 		const float blink = 0.5f + 0.5f * std::sin(clock_ * 7.0f);
-		list.rounded_rect(Rect{ field.x + 36.0f + width, field.y + 20.0f, 3.0f, 44.0f }, 1.5f, Color{ 1, 1, 1, 0.35f + 0.55f * blink });
+		list.rounded_rect(Rect{ field.x + 36.0f + width, field.y + 22.0f, 3.0f, 44.0f }, 1.5f, Color{ 1, 1, 1, 0.35f + 0.55f * blink });
 		// the keys
 		const float kw = 96.0f, kh = 84.0f, gap = 8.0f;
 		const float x0 = 960.0f - (10.0f * (kw + gap) - gap) * 0.5f;
@@ -651,15 +795,18 @@ class Screen
 			for (const Cell &c : rows_[static_cast<size_t>(r)]) {
 				const Rect box{ x0 + c.col * (kw + gap), y0 + r * (kh + gap), c.span * kw + (c.span - 1) * gap, kh };
 				const bool on = r == kbRow_ && &c == &rows_[static_cast<size_t>(r)][static_cast<size_t>(keyAt(kbRow_, kbCol_))];
-				const bool lit = c.control == 5;
-				list.bordered_rect(box, 16.0f,
-					on ? Color{ 0.30f, 0.34f, 0.62f, 0.98f } : lit ? Color{ 0.67f, 0.36f, 0.76f, 0.55f } : Color{ 1, 1, 1, 0.09f },
-					on ? 2.5f : 1.0f, Color{ 1, 1, 1, on ? 0.9f : 0.14f });
-				hui::ui::text(list, fonts.semibold, c.label.c_str(), box.cx(), box.y + 56.0f, c.control ? 28 : 36,
-					Color{ 1, 1, 1, on ? 1.0f : 0.85f }, Align::center);
+				jfstyle::card(list, box, 20.0f, on, c.control ? 1.0f : 1.6f);
+				if (c.control == 5 && !on) {
+					list.rounded_rect(box, 20.0f, jfstyle::purple.with_alpha(0.6f));
+				}
+				hui::ui::text(list, fonts.semibold, c.label.c_str(), box.cx(), box.y + (c.control ? 52.0f : 55.0f), c.control ? 27 : 36,
+					on ? jfstyle::ink : Color{ 1, 1, 1, 0.88f }, Align::center);
 			}
 		}
-		const char *hint = purpose_ == Purpose::password
+		if (purpose_ == Purpose::password) {
+			::jfremote::offer("Show or hide password", hui::Action::l3);
+		}
+		const char *hint = ::jfremote::active() ? "OK  type      Back  cancel" : purpose_ == Purpose::password
 			? "Cross type   Square delete   Triangle space   L1 symbols   R1 capitals   L3 show   Circle back"
 			: "Cross type   Square delete   Triangle space   L1 symbols   R1 capitals   Circle back";
 		hui::ui::text(list, fonts.regular, hint, 960.0f, 1000.0f, 24, Color{ 1, 1, 1, 0.5f }, Align::center);

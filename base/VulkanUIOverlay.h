@@ -32,7 +32,7 @@ void ps5StyleOverlay(ImGuiStyle &style);
 bool ps5OverlayFont(std::string &path, float &size);
 #endif
 
-#if defined(__ANDROID__)
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
 #include "VulkanAndroid.h"
 #endif
 

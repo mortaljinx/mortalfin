@@ -1,6 +1,6 @@
 # Testing Mortalfin
 
-Thank you for testing. This is a beta: the most useful thing you can do is use it the way you normally watch, and tell me
+Thank you for testing. The most useful thing you can do is use it the way you normally watch, and tell me
 what goes wrong.
 
 ## What to try
@@ -17,20 +17,23 @@ what goes wrong.
 
 Use the [bug report form](../../issues/new?template=bug_report.md). The useful parts are:
 
-- the version (Settings > About) and your console's firmware
+- the version (Settings > About), and your console's firmware or your Android TV device and its Android version
 - what you did, in order, and what you expected
 - the file: container, video and sound codecs, subtitles (Jellyfin's "Media info" shows them)
 - your TV and sound setup, if it is a picture or sound problem
 
 ## The log
 
-The app writes a log to the console's debug port. To capture it, on a computer on your network:
+**Android TV:** with adb connected, `adb logcat -d > log.txt` right after the problem.
+
+**PS5:** the app writes a log to the console's debug port. To capture it, on a computer on your network:
 
 ```bash
 nc <console address> 3232 | tee klog.txt
 ```
 
 Start that **before** you open Mortalfin, reproduce the problem, then stop it with Ctrl+C and attach `klog.txt`.
+
 **Look through the file first**: it can contain your server's address and the names of your films. Remove what you do not want to share.
 
 ## Sound output on Auto, Bitstream and PCM
