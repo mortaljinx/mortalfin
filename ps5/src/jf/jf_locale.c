@@ -1,3 +1,6 @@
+/* Before the pragma: errno is the system's (__error, in libkernel). Declared inside it, newer Clang releases take it for one
+ * of this title's own hidden functions, and the link fails with "undefined hidden symbol: __error". */
+#include <errno.h>
 #pragma GCC visibility push(hidden)
 /* Locale stand-ins for json-c. json-c parses a number by switching the thread to
  * the "C" locale (uselocale + duplocale + newlocale), calling strtod, and
@@ -32,7 +35,6 @@ locale_t uselocale(locale_t loc)
 }
 
 /* libc symbols FFmpeg and its dependencies reference that the platform lacks. */
-#include <errno.h>
 __asm__(".text\n"
         ".globl _setjmp\n.hidden _setjmp\n.type _setjmp,@function\n_setjmp:\n\tjmp setjmp@PLT\n"
         ".globl _longjmp\n.hidden _longjmp\n.type _longjmp,@function\n_longjmp:\n\tjmp longjmp@PLT\n");
@@ -49,3 +51,14 @@ void *gethostbyname(const char *name) { (void)name; return 0; }
 int getnameinfo(const void *sa, unsigned salen, char *host, unsigned hostlen, char *serv, unsigned servlen, int flags)
 { (void)sa; (void)salen; (void)host; (void)hostlen; (void)serv; (void)servlen; (void)flags; return 4; }
 int isatty(int fd) { (void)fd; errno = 25; return 0; }
+
+/* The title must export none of these, whatever the compiler makes of the pragma above */
+__asm__(".hidden duplocale\n"
+        ".hidden uselocale\n"
+        ".hidden sendmmsg\n"
+        ".hidden recvmmsg\n"
+        ".hidden ___mb_cur_max\n"
+        ".hidden gai_strerror\n"
+        ".hidden gethostbyname\n"
+        ".hidden getnameinfo\n"
+        ".hidden isatty\n");
