@@ -93,7 +93,8 @@ has all three), and a Jellyfin server it can reach. Phones, tablets and 32-bit b
    either allow *Unknown sources* for the app you install with, or turn on *Developer options → USB / network debugging*.
 2. Get the app onto it, in one of these ways:
 
-   **With the *Downloader* app** (from the TV's own app store): enter this address, which is always the newest version.
+   **With the *Downloader* app** (from the TV's own app store): enter the code **`4381444`**. It always gets the newest
+   version. The code stands for this address, which works too:
    ```
    github.com/mortaljinx/mortalfin/releases/latest/download/Mortalfin-android.apk
    ```
