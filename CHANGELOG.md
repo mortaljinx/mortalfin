@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.2 (2026-12-26)
+
+- Android TV: fixed a slight judder in films. The player could lose track of the display's refresh rate, and then showed pictures a little early or late. It now notices, and finds it again.
+- PS5: no changes.
+
 ## 1.0.1 (2026-12-26)
 
 - PS5: the licences of FFmpeg, OpenSSL, json-c, dav1d, bzip2, XZ Utils, libiconv and the LLVM runtime are now inside the app, with where to get their source.

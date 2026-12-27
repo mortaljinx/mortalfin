@@ -21,6 +21,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -30,6 +31,7 @@ extern "C" {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <unistd.h>
@@ -609,54 +611,152 @@ double Decoder::matchRefresh(double fps)
 
 double Decoder::refreshRate() { return android_refresh_rate(); }
 
-// The display's beat, from the system's own frame callbacks. Lives on the thread that asks.
-struct Beat::Impl {
+// The display's beat, from the system's own frame callbacks, heard on a thread of its own. On some devices a change of the
+// HDMI mode (a film's refresh rate, HDR) loses a callback, and then none ever comes again on that thread: so a silent thread
+// is replaced by another one. Until callbacks come, the display's stated rate gives the beat; pictures spaced evenly on that
+// are still spaced evenly.
+struct Ear { // one listening thread's
 	AChoreographer *source{ nullptr };
-	ALooper *looper{ nullptr };
-	double last{ 0.0 }, period{ 0.0 };
+	std::mutex m;
+	double last{ 0.0 }, period{ 0.0 }, heard{ 0.0 };
+	int odd{ 0 };
+	long long ticks{ 0 };
+	std::atomic<bool> stop{ false };
 
 	static void tick(int64_t ns, void *user)
 	{
-		Impl &b = *static_cast<Impl *>(user);
+		Ear &e = *static_cast<Ear *>(user);
 		const double t = static_cast<double>(ns) / 1e9;
-		if (b.last > 0.0 && t > b.last) {
-			const double gap = t - b.last;
-			if (b.period <= 0.0) {
-				b.period = gap;
-			} else if (const double n = std::round(gap / b.period); n >= 1.0 && std::fabs(gap / n - b.period) < b.period * 0.05) {
-				b.period += (gap / n - b.period) * 0.05;
-			} else {
-				b.period = gap; // another refresh rate
+		{
+			const std::lock_guard<std::mutex> guard(e.m);
+			if (e.last > 0.0 && t > e.last) {
+				const double gap = t - e.last;
+				const double n = e.period > 0.0 ? std::round(gap / e.period) : 0.0;
+				if (n >= 1.0 && std::fabs(gap / n - e.period) < e.period * 0.05) {
+					e.period += (gap / n - e.period) * 0.05;
+					e.odd = 0;
+				} else if (gap < 0.06 && (e.period <= 0.0 || ++e.odd >= 4)) {
+					e.period = gap; // another refresh rate
+					e.odd = 0;
+				}
+			}
+			e.last = t;
+			e.heard = now_seconds();
+			e.ticks++;
+		}
+		if (!e.stop) {
+			AChoreographer_postFrameCallback64(e.source, tick, user);
+		}
+	}
+	void listen(double rate)
+	{
+		{
+			const std::lock_guard<std::mutex> guard(m);
+			period = rate > 20.0 && rate < 250.0 ? 1.0 / rate : 0.0;
+			heard = now_seconds();
+		}
+		ALooper_prepare(0);
+		source = AChoreographer_getInstance();
+		if (source) {
+			AChoreographer_postFrameCallback64(source, tick, this);
+		}
+		while (!stop) {
+			if (ALooper_pollOnce(50, nullptr, nullptr, nullptr) == ALOOPER_POLL_ERROR) {
+				usleep(20000);
 			}
 		}
-		b.last = t;
-		if (b.source) {
-			AChoreographer_postFrameCallback64(b.source, tick, user);
+	}
+};
+
+struct Beat::Impl {
+	std::thread keeper;
+	std::atomic<bool> stop{ false };
+	mutable std::mutex m;
+	double last{ 0.0 }, period{ 0.0 };
+
+	void run()
+	{
+		// An ear is left behind when its thread ends: a callback cannot be taken back, and would still point at it
+		Ear *ear = nullptr;
+		std::thread listener;
+		const auto hang = [&] {
+			if (listener.joinable()) {
+				ear->stop = true;
+				listener.join();
+			}
+		};
+		const auto begin = [&](double rate) {
+			hang();
+			ear = new Ear();
+			listener = std::thread([ear, rate] { ear->listen(rate); });
+		};
+		double rate = android_refresh_rate(), rateAt = now_seconds(), base = rateAt;
+		int silent = 0, state = -1;
+		begin(rate);
+		while (!stop) {
+			usleep(5000);
+			const double now = now_seconds();
+			double l, p, heard;
+			long long ticks;
+			{
+				const std::lock_guard<std::mutex> guard(ear->m);
+				l = ear->last;
+				p = ear->period;
+				heard = ear->heard > 0.0 ? ear->heard : now;
+				ticks = ear->ticks;
+			}
+			if (now - rateAt > 1.0) {
+				rateAt = now;
+				rate = android_refresh_rate();
+			}
+			const bool hears = ticks > 3 && now - heard < 0.5 && p > 0.004 && p < 0.06;
+			if (state != (hears ? 1 : 0) && (hears || now - heard > 0.5)) {
+				state = hears ? 1 : 0;
+				say(hears ? "BEAT: the display's own frames, %.3f Hz" : "BEAT: no frame callbacks; the display says %.3f Hz", hears ? 1.0 / p : rate);
+			}
+			{
+				const std::lock_guard<std::mutex> guard(m);
+				if (hears) {
+					last = base = l;
+					period = p;
+				} else {
+					last = base;
+					period = rate > 20.0 && rate < 250.0 ? 1.0 / rate : 0.0;
+				}
+			}
+			if (now - heard > (silent < 5 ? 1.0 : 10.0)) {
+				silent++;
+				say("BEAT: listening again (%d)", silent);
+				begin(rate);
+			}
 		}
+		hang();
 	}
 };
 
 Beat::Beat() : impl_(new Impl())
 {
-	impl_->looper = ALooper_prepare(0);
-	impl_->source = AChoreographer_getInstance();
-	if (impl_->source) {
-		AChoreographer_postFrameCallback64(impl_->source, Impl::tick, impl_);
-	}
+	impl_->keeper = std::thread([this] { impl_->run(); });
 }
 
 Beat::~Beat()
 {
-	// A callback cannot be taken back, and it holds this: let the last one run out
-	if (impl_->source) {
-		impl_->source = nullptr;
-	}
-	// left to the thread's end on purpose
+	impl_->stop = true;
+	impl_->keeper.join();
+	delete impl_;
 }
 
-void Beat::wait(int ms) { ALooper_pollOnce(ms, nullptr, nullptr, nullptr); }
-double Beat::last() const { return impl_->last; }
-double Beat::period() const { return impl_->period > 0.004 && impl_->period < 0.06 ? impl_->period : 0.0; }
+void Beat::wait(int ms) { usleep(static_cast<useconds_t>(ms) * 1000); }
+double Beat::last() const
+{
+	const std::lock_guard<std::mutex> guard(impl_->m);
+	return impl_->last;
+}
+double Beat::period() const
+{
+	const std::lock_guard<std::mutex> guard(impl_->m);
+	return impl_->period;
+}
 
 bool Decoder::takes(const char *codec, int width, int height, int bits)
 {
